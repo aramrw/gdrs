@@ -26,7 +26,7 @@ cargo run -- run examples/option.gdrs
 
 ## Code Example
 
-```gdrs
+```rust
 use std::core::{Result as Res, Option as Opt}
 
 obj Vec2:
