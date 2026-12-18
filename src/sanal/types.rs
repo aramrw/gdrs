@@ -15,6 +15,12 @@ fn parse_suffix_to_type(s: &str) -> Option<Type> {
     match s {
         "i64" | "int" => Some(Type::Int),
         "i32" => Some(Type::I32),
+        "i16" => Some(Type::I16),
+        "i8" => Some(Type::I8),
+        "u64" | "uint" | "usize" => Some(Type::U64),
+        "u32" => Some(Type::U32),
+        "u16" => Some(Type::U16),
+        "u8" | "byte" => Some(Type::U8),
         "f64" | "float" => Some(Type::Float),
         "f32" => Some(Type::F32),
         "bool" => Some(Type::Bool),
@@ -23,6 +29,13 @@ fn parse_suffix_to_type(s: &str) -> Option<Type> {
         "unit" => Some(Type::Unit),
         _ => None,
     }
+}
+
+#[derive(Clone, Debug)]
+pub struct LoopBreakTracker {
+    pub allow_value: bool,
+    pub expected_ty: Option<Type>,
+    pub seen_types: Vec<(Type, crate::ast::Span)>,
 }
 
 #[derive(Clone)]
@@ -36,8 +49,14 @@ pub struct TypeCtx<'a> {
     pub extern_c_names: &'a HashMap<String, String>,
     pub trait_methods: &'a HashMap<String, Vec<(String, Vec<Type>, Type)>>,
     pub trait_impls: &'a std::collections::HashSet<(String, String)>,
+    pub const_map: &'a HashMap<String, (Type, TypedExpr, crate::ast::Visibility, Vec<String>)>,
+    pub static_map: &'a HashMap<String, (Type, bool, crate::ast::Visibility, Vec<String>)>,
+    pub current_module: Vec<String>,
+    pub enum_vis: &'a HashMap<String, (crate::ast::Visibility, Vec<String>)>,
+    pub extern_vis: &'a HashMap<String, (crate::ast::Visibility, Vec<String>)>,
     pub is_unsafe: bool,
     pub loop_depth: usize,
+    pub current_loop_breaks: Option<std::rc::Rc<RefCell<LoopBreakTracker>>>,
     pub current_return_type: Option<Type>,
     pub current_expected_type: Option<Type>,
     pub mono: &'a RefCell<Monomorphizer>,
@@ -48,6 +67,17 @@ pub struct TypeCtx<'a> {
 impl<'a> TypeCtx<'a> {
     pub fn resolve_type_annotation(&self, ty: Type) -> Type {
         match ty {
+            Type::Obj(name) if name == "u64" || name == "U64" || name == "usize" || name == "uint" => Type::U64,
+            Type::Obj(name) if name == "u32" || name == "U32" => Type::U32,
+            Type::Obj(name) if name == "u16" || name == "U16" => Type::U16,
+            Type::Obj(name) if name == "u8" || name == "U8" || name == "byte" => Type::U8,
+            Type::Obj(name) if name == "i64" || name == "I64" || name == "int" || name == "isize" => Type::Int,
+            Type::Obj(name) if name == "i32" || name == "I32" => Type::I32,
+            Type::Obj(name) if name == "i16" || name == "I16" => Type::I16,
+            Type::Obj(name) if name == "i8" || name == "I8" => Type::I8,
+            Type::Obj(name) if name == "f64" || name == "F64" || name == "float" => Type::Float,
+            Type::Obj(name) if name == "f32" || name == "F32" => Type::F32,
+            Type::Obj(name) if name == "bool" || name == "Bool" => Type::Bool,
             Type::Obj(name)
                 if name.starts_with("std_core_Option")
                     || name.starts_with("std_core_Result")
@@ -75,8 +105,19 @@ impl<'a> TypeCtx<'a> {
             Type::Ptr(elem) => Type::Ptr(crate::ast::intern_type(self.resolve_type_annotation(*elem))),
             Type::Ref(elem) => Type::Ref(crate::ast::intern_type(self.resolve_type_annotation(*elem))),
             Type::MutRef(elem) => Type::MutRef(crate::ast::intern_type(self.resolve_type_annotation(*elem))),
+            Type::Box(elem) => Type::Box(crate::ast::intern_type(self.resolve_type_annotation(*elem))),
             Type::Rc(elem) => Type::Rc(crate::ast::intern_type(self.resolve_type_annotation(*elem))),
             Type::Arc(elem) => Type::Arc(crate::ast::intern_type(self.resolve_type_annotation(*elem))),
+            Type::FnPtr(params, ret) => {
+                let resolved_params: Vec<Type> = params
+                    .iter()
+                    .map(|p| self.resolve_type_annotation(*p))
+                    .collect();
+                Type::FnPtr(
+                    crate::ast::intern_tuple(&resolved_params),
+                    crate::ast::intern_type(self.resolve_type_annotation(*ret)),
+                )
+            }
             other => other,
         }
     }
@@ -87,14 +128,15 @@ impl<'a> TypeCtx<'a> {
                 | Type::Vec(_)
                 | Type::Array(..)
                 | Type::DynTrait(_)
+                | Type::Box(_)
                 | Type::Rc(_)
                 | Type::Arc(_) => true,
                 Type::Tuple(elems) => elems.iter().any(|e| inner(ctx, e, visited)),
                 Type::Enum(name) => {
                     !(name.starts_with("std_core_Option_ptr")
                         || name.starts_with("std_core_Option_void")
-                        || name.contains("_ptr_")
-                        || name.contains("_void"))
+                        || name.starts_with("Option_ptr")
+                        || name.starts_with("Option_void"))
                 }
                 Type::Obj(name) => {
                     if !visited.insert((*name).to_string()) {
@@ -144,8 +186,38 @@ impl<'a> TypeCtx<'a> {
                     span: span.clone(),
                 });
             }
-            TypedExpr::FieldAccess(_, field_name, field_ty, span)
-                if self.has_drop_ownership(field_ty) =>
+            TypedExpr::Deref(inner, elem_ty, span)
+                if matches!(
+                    inner.as_ref(),
+                    TypedExpr::Call(fn_name, ..)
+                        if fn_name.ends_with("_index")
+                            || fn_name.ends_with("_index_mut")
+                            || fn_name.ends_with("_deref")
+                            || fn_name.ends_with("_deref_mut")
+                ) && self.has_drop_ownership(elem_ty) =>
+            {
+                errors.push(SemanticError {
+                    code: "E0507",
+                    message: format!(
+                        "Cannot move out of indexed content of type `{elem_ty:?}`"
+                    ),
+                    label: "Cannot move out of indexed container".to_string(),
+                    secondary_label: None,
+                    help: Some(
+                        "Borrow the element instead (e.g. `&container[i]`) or `.clone()` it"
+                            .to_string(),
+                    ),
+                    span: span.clone(),
+                });
+            }
+            TypedExpr::FieldAccess(base, field_name, field_ty, span)
+                if !(field_name.starts_with("__cap_")
+                    && matches!(
+                        base.as_ref(),
+                        TypedExpr::Ident(n, Type::Obj(s), _)
+                            if n == "self" && s.starts_with("__Closure_")
+                    ))
+                    && self.has_drop_ownership(field_ty) =>
             {
                 errors.push(SemanticError {
                     code: "E0507",
@@ -161,6 +233,67 @@ impl<'a> TypeCtx<'a> {
                 });
             }
             _ => {}
+        }
+    }
+
+    pub fn resolve_static(
+        &self,
+        name: &str,
+    ) -> Option<(String, Type, bool, crate::ast::Visibility, Vec<String>)> {
+        let normalized = name.replace("::", "_");
+        let local_key = if !self.current_module.is_empty() {
+            Some(format!("{}_{}", self.current_module.join("_"), name))
+        } else {
+            None
+        };
+        if let Some(k) = local_key {
+            if let Some((ty, is_mut, vis, decl_mod)) = self.static_map.get(&k) {
+                return Some((k, *ty, *is_mut, *vis, decl_mod.clone()));
+            }
+        }
+        if let Some((ty, is_mut, vis, decl_mod)) = self.static_map.get(name) {
+            return Some((name.to_string(), *ty, *is_mut, *vis, decl_mod.clone()));
+        }
+        if let Some((ty, is_mut, vis, decl_mod)) = self.static_map.get(&normalized) {
+            return Some((normalized, *ty, *is_mut, *vis, decl_mod.clone()));
+        }
+        None
+    }
+
+    pub fn extract_static_root<'b>(&self, mut expr: &'b TypedExpr) -> Option<&'b str> {
+        loop {
+            match expr {
+                TypedExpr::StaticRef(name, _, _) => return Some(name.as_str()),
+                TypedExpr::FieldAccess(inner, _, _, _)
+                | TypedExpr::IndexAccess(inner, _, _, _) => {
+                    expr = inner.as_ref();
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    pub fn check_static_lvalue_mutable(
+        &self,
+        expr: &TypedExpr,
+        code: &'static str,
+        errors: &mut Vec<SemanticError>,
+        span: &crate::ast::Span,
+    ) {
+        if let Some(static_sym) = self.extract_static_root(expr) {
+            if let Some((_, is_mut, _, _)) = self.static_map.get(static_sym) {
+                if !*is_mut {
+                    let clean = static_sym.rsplit('_').next().unwrap_or(static_sym);
+                    errors.push(SemanticError {
+                        code,
+                        message: format!("Cannot mutate immutable static item `{clean}`"),
+                        label: format!("`{clean}` is an immutable static item"),
+                        secondary_label: None,
+                        help: Some(format!("Declare `static mut {clean}` and access inside an `unsafe:` block")),
+                        span: span.clone(),
+                    });
+                }
+            }
         }
     }
 
@@ -241,19 +374,26 @@ impl<'a> TypeCtx<'a> {
                         }
                     }
                     let mut field_offsets = HashMap::new();
+                    let mut field_vis = HashMap::new();
                     let mut offset = 0u32;
                     for field in &decl.fields {
-                        let resolved_ty = self
-                            .infer
-                            .borrow_mut()
-                            .resolve(crate::sanal::mono::substitute_type(field.ty, &env));
+                        let sub_ty = crate::sanal::mono::substitute_type(field.ty, &env);
+                        let resolved_ty = self.infer.borrow_mut().resolve(sub_ty);
                         field_offsets.insert(field.name.clone(), (offset, resolved_ty));
+                        field_vis.insert(field.name.clone(), field.vis);
                         offset += 8;
                     }
+                    let (repr_align, repr_packed) =
+                        crate::sanal::parse_struct_repr(&decl.attributes, &mut Vec::new());
                     return Some(StructLayout {
                         name: name.to_string(),
                         total_size: offset,
                         field_offsets,
+                        vis: decl.vis,
+                        module_path: decl.module_path.clone(),
+                        field_vis,
+                        repr_align,
+                        repr_packed,
                     });
                 }
             }
@@ -370,6 +510,12 @@ impl<'a> TypeCtx<'a> {
 
     pub fn get_fn(&self, name: &str) -> Option<FuncDecl> {
         let fn_map = self.fn_map.borrow();
+        if !self.current_module.is_empty() {
+            let local_name = format!("{}_{}", self.current_module.join("_"), name);
+            if let Some(f) = fn_map.get(&local_name) {
+                return Some(f.clone());
+            }
+        }
         if let Some(f) = fn_map.get(name) {
             return Some(f.clone());
         }
@@ -406,12 +552,21 @@ pub fn type_check_expr<'a>(
         Expr::Float(f, span) => Some(TypedExpr::Float(*f, span.clone())),
         Expr::Bool(b, span) => Some(TypedExpr::Bool(*b, span.clone())),
         Expr::String(s, span) => Some(TypedExpr::String(s.clone(), span.clone())),
-        Expr::Range(start, end, span) => {
+        Expr::Range(start, end, inclusive, span) => {
             let t_start = type_check_expr(scopes, errors, type_ctx, start)?;
-            let t_end = type_check_expr(scopes, errors, type_ctx, end)?;
+            let t_end = if let Expr::Ident(end_name, end_span) = end.as_ref() {
+                if end_name == "__slice_len__" {
+                    TypedExpr::Ident(end_name.clone(), Type::Int, end_span.clone())
+                } else {
+                    type_check_expr(scopes, errors, type_ctx, end)?
+                }
+            } else {
+                type_check_expr(scopes, errors, type_ctx, end)?
+            };
             Some(TypedExpr::Range(
                 Box::new(t_start),
                 Box::new(t_end),
+                *inclusive,
                 Type::Obj(crate::ast::intern_str("Range")),
                 span.clone(),
             ))
@@ -424,6 +579,9 @@ pub fn type_check_expr<'a>(
         }
         Expr::LetTuple(pat, explicit_ty, value, span) => {
             vars::type_check_let_tuple(scopes, errors, type_ctx, pat, explicit_ty.as_ref(), value, span)
+        }
+        Expr::LetStruct(pat, explicit_ty, value, span) => {
+            vars::type_check_let_struct(scopes, errors, type_ctx, pat, explicit_ty.as_ref(), value, span)
         }
         Expr::Assign(name, value, span) => {
             vars::type_check_assign(scopes, errors, type_ctx, name, value, span)
@@ -457,18 +615,36 @@ pub fn type_check_expr<'a>(
         Expr::Block(stmts, span) => control_flow::type_check_block(scopes, errors, type_ctx, stmts, span),
         Expr::Unsafe(stmts, span) => control_flow::type_check_unsafe(scopes, errors, type_ctx, stmts, span),
         Expr::Match(target_expr, arms, span) => control_flow::type_check_match(scopes, errors, type_ctx, target_expr, arms, span),
+        Expr::LetElse {
+            variant_name,
+            bindings,
+            target,
+            else_body,
+            span,
+        } => control_flow::type_check_let_else(
+            scopes,
+            errors,
+            type_ctx,
+            variant_name,
+            bindings,
+            target,
+            else_body,
+            span,
+        ),
         Expr::Try(inner_expr, span) => control_flow::type_check_try(scopes, errors, type_ctx, inner_expr, span),
         Expr::While(cond, body, span) => control_flow::type_check_while(scopes, errors, type_ctx, cond, body, span),
+        Expr::Loop(body, span) => control_flow::type_check_loop(scopes, errors, type_ctx, body, span),
         Expr::If(cond, body, span) => control_flow::type_check_if(scopes, errors, type_ctx, cond, body, span),
         Expr::IfElse(cond, then_b, else_b, span) => control_flow::type_check_if_else(scopes, errors, type_ctx, cond, then_b, else_b, span),
         Expr::Return(opt_expr, span) => control_flow::type_check_return(scopes, errors, type_ctx, opt_expr.as_deref(), span),
-        Expr::Break(span) => control_flow::type_check_break(errors, type_ctx, span),
+        Expr::Break(opt_expr, span) => control_flow::type_check_break(scopes, errors, type_ctx, opt_expr.as_deref(), span),
         Expr::Continue(span) => control_flow::type_check_continue(errors, type_ctx, span),
 
         // Functions & Invocation
         Expr::Call(raw_name, args, span) => calls::type_check_call(scopes, errors, type_ctx, raw_name, args, span),
         Expr::MacroCall(name, args, span) => calls::type_check_macro_call(scopes, errors, type_ctx, name, args, span),
-        Expr::Closure(params, body, span) => calls::type_check_closure(scopes, errors, type_ctx, params, body, span),
+        Expr::Closure(is_move, params, body, span) => calls::type_check_closure(scopes, errors, type_ctx, *is_move, params, body, span),
+        Expr::CompoundAssign(op, lhs, rhs, span) => binops::type_check_compound_assign(scopes, errors, type_ctx, *op, lhs, rhs, span),
 
         // Structs, Enums, Arrays, Tuples, Indexing
         Expr::ArrayInit(elems, span) => objects::type_check_array_init(scopes, errors, type_ctx, elems, span),
@@ -486,6 +662,15 @@ pub fn type_check_expr<'a>(
         Expr::DerefAssign(ptr, val, span) => refs::type_check_deref_assign(scopes, errors, type_ctx, ptr, val, span),
         Expr::Cast(inner, target_ty, span) => {
             let t_inner = type_check_expr(scopes, errors, type_ctx, inner)?;
+            if let Type::DynTrait(t_name) = type_ctx.resolve_type_annotation(*target_ty) {
+                let inner_ty = type_ctx.infer.borrow_mut().resolve(t_inner.ty());
+                if !matches!(inner_ty, Type::DynTrait(_)) {
+                    type_ctx.validate_dyn_coercion(&inner_ty, t_name, span, errors);
+                    type_ctx.check_not_moved_from_projection(&t_inner, errors);
+                    crate::sanal::compat::mark_expr_moved_if_ident(scopes, errors, &t_inner);
+                    return Some(TypedExpr::CoerceToDyn(Box::new(t_inner), t_name, span.clone()));
+                }
+            }
             Some(TypedExpr::Cast(Box::new(t_inner), *target_ty, span.clone()))
         }
     }

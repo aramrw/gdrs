@@ -11,6 +11,37 @@ use crate::codegen::layout::{
     emit_memcpy_bytes, find_struct_layout, is_aggregate_type, size_and_align, tuple_field_offsets,
 };
 
+fn store_scalar_in_temp_slot(builder: &mut FunctionBuilder, val: Value) -> Value {
+    let slot = builder.create_sized_stack_slot(StackSlotData::new(
+        StackSlotKind::ExplicitSlot,
+        8,
+        0,
+    ));
+    let ptr = builder.ins().stack_addr(types::I64, slot, 0);
+    builder.ins().store(MemFlags::new(), val, ptr, 0);
+    ptr
+}
+
+fn is_ref_passthrough_ty(
+    ty: &Type,
+    struct_layouts: &std::collections::HashMap<String, crate::sanal::StructLayout>,
+    enum_layouts: &std::collections::HashMap<String, Vec<(String, i64, Vec<Type>)>>,
+) -> bool {
+    is_aggregate_type(ty, struct_layouts, enum_layouts)
+        || matches!(
+            ty,
+            Type::Obj(_)
+                | Type::Enum(_)
+                | Type::String
+                | Type::Vec(_)
+                | Type::Slice(_)
+                | Type::Array(_, _)
+                | Type::Ref(_)
+                | Type::MutRef(_)
+                | Type::DynTrait(_)
+        )
+}
+
 pub fn compile_ref<M: Module>(
     builder: &mut FunctionBuilder,
     inner_expr: &TypedExpr,
@@ -18,60 +49,36 @@ pub fn compile_ref<M: Module>(
     module: &mut M,
 ) -> Value {
     match inner_expr {
+        TypedExpr::StaticRef(name, _, _) => {
+            let is_mut = cg
+                .meta
+                .static_globals
+                .get(name)
+                .map(|(_, m)| *m)
+                .unwrap_or(false);
+            crate::codegen::expr::emit_static_addr(builder, name, is_mut, module)
+        }
         TypedExpr::Ident(name, ty, _) => {
+            if matches!(ty, Type::DynTrait(_)) {
+                return compile_expr(builder, inner_expr, cg, module);
+            }
             if let Some(&(slot, _)) = cg.var_slots.get(name) {
                 return builder.ins().stack_addr(types::I64, slot, 0);
             }
             let val = compile_expr(builder, inner_expr, cg, module);
-            if is_aggregate_type(ty, &cg.meta.struct_layouts, cg.meta.enum_layouts)
-                || matches!(
-                    ty,
-                    Type::Obj(_)
-                        | Type::Enum(_)
-                        | Type::Str
-                        | Type::String
-                        | Type::Vec(_)
-                        | Type::Slice(_)
-                        | Type::Array(_, _)
-                        | Type::Ref(_)
-                        | Type::MutRef(_)
-                )
-            {
+            if is_ref_passthrough_ty(ty, &cg.meta.struct_layouts, cg.meta.enum_layouts) {
                 val
             } else {
-                let slot = builder.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    0,
-                ));
-                let ptr = builder.ins().stack_addr(types::I64, slot, 0);
-                builder.ins().store(MemFlags::new(), val, ptr, 0);
-                ptr
+                store_scalar_in_temp_slot(builder, val)
             }
         }
         TypedExpr::FieldAccess(target, field_name, field_ty, _) => {
-            if is_aggregate_type(field_ty, &cg.meta.struct_layouts, cg.meta.enum_layouts)
-                || matches!(
-                    field_ty,
-                    Type::Obj(_)
-                        | Type::Enum(_)
-                        | Type::Str
-                        | Type::String
-                        | Type::Vec(_)
-                        | Type::Slice(_)
-                        | Type::Array(_, _)
-                        | Type::Ref(_)
-                        | Type::MutRef(_)
-                )
-            {
+            if is_ref_passthrough_ty(field_ty, &cg.meta.struct_layouts, cg.meta.enum_layouts) {
                 return compile_expr(builder, inner_expr, cg, module);
             }
-            let base_ptr = compile_expr(builder, target, cg, module);
+            let (base_ptr, unwrapped_target) =
+                crate::codegen::objects::unwrap_struct_base_ptr(builder, target, cg, module);
             let mut offset = 0i32;
-            let unwrapped_target = match target.ty() {
-                Type::Ref(inner) | Type::MutRef(inner) => *inner,
-                other => other,
-            };
             if let Type::Tuple(elems) = unwrapped_target {
                 if let Ok(idx) = field_name.parse::<usize>() {
                     let (_, _, offsets) =
@@ -100,10 +107,36 @@ pub fn compile_ref<M: Module>(
             }
         }
         TypedExpr::IndexAccess(target, idx, elem_ty, _) => {
-            crate::codegen::arrays::compile_index_addr(builder, target, idx, elem_ty, cg, module).0
+            if matches!(idx.as_ref(), TypedExpr::Range(..))
+                || matches!(elem_ty, Type::Slice(_) | Type::Str)
+            {
+                compile_expr(builder, inner_expr, cg, module)
+            } else {
+                crate::codegen::arrays::compile_index_addr(builder, target, idx, elem_ty, cg, module)
+                    .0
+            }
         }
-        TypedExpr::Deref(ptr_expr, _, _) => compile_expr(builder, ptr_expr, cg, module),
-        _ => compile_expr(builder, inner_expr, cg, module),
+        TypedExpr::Deref(ptr_expr, deref_ty, _) => {
+            let ptr_val = compile_expr(builder, ptr_expr, cg, module);
+            if matches!(ptr_expr.ty(), Type::Rc(_) | Type::Arc(_)) {
+                if is_aggregate_type(deref_ty, &cg.meta.struct_layouts, cg.meta.enum_layouts) {
+                    builder.ins().load(types::I64, MemFlags::new(), ptr_val, 8)
+                } else {
+                    builder.ins().iadd_imm(ptr_val, 8)
+                }
+            } else {
+                ptr_val
+            }
+        }
+        _ => {
+            let ty = inner_expr.ty();
+            let val = compile_expr(builder, inner_expr, cg, module);
+            if is_ref_passthrough_ty(&ty, &cg.meta.struct_layouts, cg.meta.enum_layouts) {
+                val
+            } else {
+                store_scalar_in_temp_slot(builder, val)
+            }
+        }
     }
 }
 
@@ -114,6 +147,25 @@ pub fn compile_deref<M: Module>(
     cg: &mut CodegenCtx,
     module: &mut M,
 ) -> Value {
+    if matches!(inner_expr.ty(), Type::Box(_)) && !ty.is_copy() {
+        let ptr_val = compile_expr(builder, inner_expr, cg, module);
+        cg.cancel_temp(ptr_val);
+        let res_val = if is_aggregate_type(ty, &cg.meta.struct_layouts, cg.meta.enum_layouts) {
+            let (size, align) = size_and_align(ty, &cg.meta.struct_layouts, cg.meta.enum_layouts);
+            let (_, dst_addr) = crate::codegen::layout::alloc_stack_slot(builder, size, align);
+            emit_memcpy_bytes(builder, module, dst_addr, ptr_val, size);
+            dst_addr
+        } else {
+            let load_ty = cranelift_type_of(ty);
+            builder.ins().load(load_ty, MemFlags::new(), ptr_val, 0)
+        };
+        crate::codegen::drops::synthesis::emit_free_call(builder, ptr_val, module);
+        if let TypedExpr::Ident(b_name, _, _) = inner_expr {
+            cg.mark_moved(builder, b_name);
+        }
+        return res_val;
+    }
+
     let ptr_val = compile_expr(builder, inner_expr, cg, module);
     let is_rc_arc = matches!(inner_expr.ty(), Type::Rc(_) | Type::Arc(_));
     if is_aggregate_type(ty, &cg.meta.struct_layouts, cg.meta.enum_layouts) {
@@ -147,6 +199,7 @@ pub fn compile_deref_assign<M: Module>(
 
     let (is_rc_arc, inner_ty, drop_inner) = match ptr_expr.ty() {
         Type::Rc(inner) | Type::Arc(inner) => (true, *inner, Some(*inner)),
+        Type::Box(inner) => (false, *inner, Some(*inner)),
         Type::Ptr(inner) => (false, *inner, None),
         Type::MutRef(inner) => (false, *inner, Some(*inner)),
         _ => (false, val_expr.ty(), None),

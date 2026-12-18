@@ -2,7 +2,7 @@
 //! Type checking for arithmetic, bitwise, relational, and logical binary/unary operators.
 
 use crate::{
-    ast::{Expr, Span, Type, TypedExpr},
+    ast::{AssignOp, Expr, Span, Type, TypedExpr},
     sanal::{
         types::{type_check_expr, TypeCtx},
         ScopeStack, SemanticError,
@@ -11,12 +11,12 @@ use crate::{
 
 #[inline]
 pub fn is_int(ty: Type) -> bool {
-    matches!(ty, Type::I32 | Type::Int)
+    ty.is_integer()
 }
 
 #[inline]
 pub fn is_float(ty: Type) -> bool {
-    matches!(ty, Type::F32 | Type::Float)
+    ty.is_float()
 }
 
 pub fn check_binary_op(
@@ -48,15 +48,55 @@ pub fn check_binary_op(
     }
     drop(infer);
 
+    if l_ty == r_ty && (is_int(l_ty) || (allow_float && is_float(l_ty))) {
+        return l_ty;
+    }
+    if (op_name == ">>" || op_name == "<<") && is_int(l_ty) && is_int(r_ty) {
+        return l_ty;
+    }
+    if is_int(l_ty) && is_int(r_ty) {
+        if l_ty.is_unsigned_integer() && r_ty == Type::Int {
+            return l_ty;
+        }
+        if r_ty.is_unsigned_integer() && l_ty == Type::Int {
+            return r_ty;
+        }
+        if l_ty.is_unsigned_integer() && r_ty.is_unsigned_integer() {
+            return if l_ty == Type::U64 || r_ty == Type::U64 {
+                Type::U64
+            } else if l_ty == Type::U32 || r_ty == Type::U32 {
+                Type::U32
+            } else if l_ty == Type::U16 || r_ty == Type::U16 {
+                Type::U16
+            } else {
+                Type::U8
+            };
+        }
+        return if l_ty == Type::Int || r_ty == Type::Int {
+            Type::Int
+        } else if l_ty == Type::I32 || r_ty == Type::I32 {
+            Type::I32
+        } else if l_ty == Type::I16 || r_ty == Type::I16 {
+            Type::I16
+        } else {
+            Type::I8
+        };
+    }
+    if allow_float && is_float(l_ty) && is_float(r_ty) {
+        return if l_ty == Type::Float || r_ty == Type::Float {
+            Type::Float
+        } else {
+            Type::F32
+        };
+    }
+    if allow_float && is_int(l_ty) && is_float(r_ty) {
+        return r_ty;
+    }
+    if allow_float && is_float(l_ty) && is_int(r_ty) {
+        return l_ty;
+    }
+
     match (l_ty, r_ty) {
-        (Type::I32, Type::I32) => Type::I32,
-        (Type::Int, Type::Int) => Type::Int,
-        (Type::I32, Type::Int) | (Type::Int, Type::I32) => Type::Int,
-        (Type::F32, Type::F32) if allow_float => Type::F32,
-        (Type::Float, Type::Float) if allow_float => Type::Float,
-        (Type::F32, Type::Float) | (Type::Float, Type::F32) if allow_float => Type::Float,
-        _ if allow_float && is_int(l_ty) && is_float(r_ty) => r_ty,
-        _ if allow_float && is_float(l_ty) && is_int(r_ty) => l_ty,
         (Type::Generic(g), _) | (_, Type::Generic(g)) => Type::Generic(g),
         (Type::Infer(id), Type::Infer(_)) => Type::Infer(id),
         (Type::Infer(_), other) if allow_float && (is_int(other) || is_float(other)) => other,
@@ -72,7 +112,7 @@ pub fn check_binary_op(
                 help: if !allow_float && (is_float(l_ty) || is_float(r_ty)) {
                     Some("Bitwise operations can only be used on integers.".into())
                 } else {
-                    Some("Both operands must be numeric types (i32, i64, f32, f64).".into())
+                    Some("Both operands must be numeric types.".into())
                 },
                 span: span.clone(),
             });
@@ -99,13 +139,9 @@ fn check_ord_comparison(
     }
     drop(infer);
 
-    if !matches!(
-        l,
-        Type::Int | Type::I32 | Type::Float | Type::F32 | Type::Generic(_) | Type::Infer(_)
-    ) || !matches!(
-        r,
-        Type::Int | Type::I32 | Type::Float | Type::F32 | Type::Generic(_) | Type::Infer(_)
-    ) {
+    let is_l_num = l.is_numeric() || matches!(l, Type::Generic(_) | Type::Infer(_));
+    let is_r_num = r.is_numeric() || matches!(r, Type::Generic(_) | Type::Infer(_));
+    if !is_l_num || !is_r_num {
         errors.push(SemanticError {
             code: "E0308",
             message: format!("Cannot compare types `{l:?}` and `{r:?}` with '{op_name}'"),
@@ -141,11 +177,7 @@ fn check_equality_operands(
         r,
         Type::Str | Type::String | Type::Obj("String") | Type::Obj("std_string_String")
     );
-    let numeric_compatible = matches!(
-        (l, r),
-        (Type::I32 | Type::Int, Type::I32 | Type::Int)
-            | (Type::F32 | Type::Float, Type::F32 | Type::Float)
-    );
+    let numeric_compatible = (l.is_integer() && r.is_integer()) || (l.is_float() && r.is_float());
     if l != r
         && !numeric_compatible
         && !is_str_eq
@@ -164,7 +196,7 @@ fn check_equality_operands(
     }
 }
 
-fn lookup_struct_method_fn<'a>(type_ctx: &TypeCtx<'a>, struct_name: &str, method: &str) -> Option<crate::ast::FuncDecl> {
+pub(crate) fn lookup_struct_method_fn<'a>(type_ctx: &TypeCtx<'a>, struct_name: &str, method: &str) -> Option<crate::ast::FuncDecl> {
     let mangled = format!("{}_{}", struct_name, method);
     if let Some(fn_info) = type_ctx.get_fn(&mangled) {
         return Some(fn_info);
@@ -178,6 +210,159 @@ fn lookup_struct_method_fn<'a>(type_ctx: &TypeCtx<'a>, struct_name: &str, method
         }
     }
     None
+}
+
+fn extract_struct_name_from_ty(type_ctx: &TypeCtx<'_>, ty: Type) -> Option<&'static str> {
+    let resolved = type_ctx.infer.borrow_mut().probe(ty);
+    match resolved {
+        Type::Obj(s) => Some(s),
+        Type::Ref(inner) | Type::MutRef(inner) => match *inner {
+            Type::Obj(s) => Some(s),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+pub(crate) fn auto_borrow_op_arg_if_ref(
+    param_ty: Type,
+    arg: &mut TypedExpr,
+    scopes: &ScopeStack,
+    errors: &mut Vec<SemanticError>,
+    type_ctx: &TypeCtx<'_>,
+) {
+    let resolved_param = type_ctx.infer.borrow_mut().probe(param_ty);
+    let resolved_arg = type_ctx.infer.borrow_mut().probe(arg.ty());
+    if let Type::Ref(expected) = resolved_param {
+        if !matches!(resolved_arg, Type::Ref(_) | Type::MutRef(_))
+            && crate::sanal::compat::is_type_compatible(&expected, &resolved_arg)
+        {
+            if let Some(root_var) = crate::sanal::compat::extract_root_var(arg) {
+                if let Some((true, holder)) = scopes.active_borrow(root_var) {
+                    errors.push(SemanticError {
+                        code: "E0502",
+                        message: format!(
+                            "Cannot borrow `{root_var}` as immutable because it is also borrowed as mutable by `{holder}`"
+                        ),
+                        label: "Immutable borrow occurs here".to_string(),
+                        secondary_label: None,
+                        help: None,
+                        span: arg.span(),
+                    });
+                }
+            }
+            let arg_span = arg.span();
+            *arg = TypedExpr::Ref(
+                Box::new(arg.clone()),
+                false,
+                Type::Ref(expected),
+                arg_span,
+            );
+        }
+    }
+}
+
+fn finish_overloaded_op_call<'a>(
+    fn_info: crate::ast::FuncDecl,
+    mut args: Vec<TypedExpr>,
+    scopes: &mut ScopeStack,
+    errors: &mut Vec<SemanticError>,
+    type_ctx: &TypeCtx<'a>,
+    span: &Span,
+) -> TypedExpr {
+    if !args.is_empty() && !fn_info.params.is_empty() {
+        auto_borrow_op_arg_if_ref(fn_info.params[0].ty, &mut args[0], scopes, errors, type_ctx);
+    }
+    if args.len() == 2 && fn_info.params.len() == 2 {
+        auto_borrow_op_arg_if_ref(fn_info.params[1].ty, &mut args[1], scopes, errors, type_ctx);
+    }
+    crate::sanal::calls::validation::validate_call_arguments(
+        &fn_info,
+        &mut args,
+        true,
+        &fn_info.name,
+        scopes,
+        errors,
+        type_ctx,
+        span,
+    );
+    let ret_ty = type_ctx.infer.borrow_mut().resolve(fn_info.return_type);
+    TypedExpr::Call(fn_info.name.clone(), args, ret_ty, span.clone())
+}
+
+fn lookup_op_method_for_ty<'a>(
+    type_ctx: &TypeCtx<'a>,
+    ty: Type,
+    method: &str,
+) -> Option<crate::ast::FuncDecl> {
+    let resolved = type_ctx.infer.borrow_mut().probe(ty);
+    match resolved {
+        Type::Ref(inner) => {
+            if let Type::Obj(s) = *inner {
+                let ref_prefix = format!("__ref_{s}");
+                if let Some(f) = lookup_struct_method_fn(type_ctx, &ref_prefix, method) {
+                    return Some(f);
+                }
+                return lookup_struct_method_fn(type_ctx, s, method);
+            }
+            None
+        }
+        Type::MutRef(inner) => {
+            if let Type::Obj(s) = *inner {
+                let mutref_prefix = format!("__mutref_{s}");
+                if let Some(f) = lookup_struct_method_fn(type_ctx, &mutref_prefix, method) {
+                    return Some(f);
+                }
+                let ref_prefix = format!("__ref_{s}");
+                if let Some(f) = lookup_struct_method_fn(type_ctx, &ref_prefix, method) {
+                    return Some(f);
+                }
+                return lookup_struct_method_fn(type_ctx, s, method);
+            }
+            None
+        }
+        Type::Obj(s) => lookup_struct_method_fn(type_ctx, s, method),
+        _ => None,
+    }
+}
+
+fn try_type_check_overloaded_binop<'a>(
+    t_lhs: &TypedExpr,
+    t_rhs: &TypedExpr,
+    method: &str,
+    scopes: &mut ScopeStack,
+    errors: &mut Vec<SemanticError>,
+    type_ctx: &TypeCtx<'a>,
+    span: &Span,
+) -> Option<TypedExpr> {
+    let fn_info = lookup_op_method_for_ty(type_ctx, t_lhs.ty(), method)?;
+    Some(finish_overloaded_op_call(
+        fn_info,
+        vec![t_lhs.clone(), t_rhs.clone()],
+        scopes,
+        errors,
+        type_ctx,
+        span,
+    ))
+}
+
+fn try_type_check_overloaded_unop<'a>(
+    t_val: &TypedExpr,
+    method: &str,
+    scopes: &mut ScopeStack,
+    errors: &mut Vec<SemanticError>,
+    type_ctx: &TypeCtx<'a>,
+    span: &Span,
+) -> Option<TypedExpr> {
+    let fn_info = lookup_op_method_for_ty(type_ctx, t_val.ty(), method)?;
+    Some(finish_overloaded_op_call(
+        fn_info,
+        vec![t_val.clone()],
+        scopes,
+        errors,
+        type_ctx,
+        span,
+    ))
 }
 
 pub fn type_check_add<'a>(
@@ -202,15 +387,10 @@ pub fn type_check_add<'a>(
         let ty = t_rhs.ty();
         return Some(TypedExpr::Add(Box::new(t_lhs), Box::new(t_rhs), ty, span.clone()));
     }
-    if let Type::Obj(struct_name) = t_lhs.ty() {
-        if let Some(fn_info) = lookup_struct_method_fn(type_ctx, struct_name, "add") {
-            return Some(TypedExpr::Call(
-                fn_info.name.clone(),
-                vec![t_lhs, t_rhs],
-                fn_info.return_type,
-                span.clone(),
-            ));
-        }
+    if let Some(call) =
+        try_type_check_overloaded_binop(&t_lhs, &t_rhs, "add", scopes, errors, type_ctx, span)
+    {
+        return Some(call);
     }
     let ty = check_binary_op("+", &t_lhs, &t_rhs, true, type_ctx, span, errors);
     Some(TypedExpr::Add(
@@ -239,15 +419,10 @@ pub fn type_check_sub<'a>(
         let ty = t_lhs.ty();
         return Some(TypedExpr::Sub(Box::new(t_lhs), Box::new(t_rhs), ty, span.clone()));
     }
-    if let Type::Obj(struct_name) = t_lhs.ty() {
-        if let Some(fn_info) = lookup_struct_method_fn(type_ctx, struct_name, "sub") {
-            return Some(TypedExpr::Call(
-                fn_info.name.clone(),
-                vec![t_lhs, t_rhs],
-                fn_info.return_type,
-                span.clone(),
-            ));
-        }
+    if let Some(call) =
+        try_type_check_overloaded_binop(&t_lhs, &t_rhs, "sub", scopes, errors, type_ctx, span)
+    {
+        return Some(call);
     }
     let ty = check_binary_op("-", &t_lhs, &t_rhs, true, type_ctx, span, errors);
     Some(TypedExpr::Sub(
@@ -272,15 +447,10 @@ pub fn type_check_mul<'a>(
     if crate::sanal::compat::is_diverging_expr(&t_rhs) {
         scopes.restore_moves(&pre_rhs_moves);
     }
-    if let Type::Obj(struct_name) = t_lhs.ty() {
-        if let Some(fn_info) = lookup_struct_method_fn(type_ctx, struct_name, "mul") {
-            return Some(TypedExpr::Call(
-                fn_info.name.clone(),
-                vec![t_lhs, t_rhs],
-                fn_info.return_type,
-                span.clone(),
-            ));
-        }
+    if let Some(call) =
+        try_type_check_overloaded_binop(&t_lhs, &t_rhs, "mul", scopes, errors, type_ctx, span)
+    {
+        return Some(call);
     }
     let ty = check_binary_op("*", &t_lhs, &t_rhs, true, type_ctx, span, errors);
     Some(TypedExpr::Mul(
@@ -305,18 +475,44 @@ pub fn type_check_div<'a>(
     if crate::sanal::compat::is_diverging_expr(&t_rhs) {
         scopes.restore_moves(&pre_rhs_moves);
     }
-    if let Type::Obj(struct_name) = t_lhs.ty() {
-        if let Some(fn_info) = lookup_struct_method_fn(type_ctx, struct_name, "div") {
-            return Some(TypedExpr::Call(
-                fn_info.name.clone(),
-                vec![t_lhs, t_rhs],
-                fn_info.return_type,
-                span.clone(),
-            ));
-        }
+    if let Some(call) =
+        try_type_check_overloaded_binop(&t_lhs, &t_rhs, "div", scopes, errors, type_ctx, span)
+    {
+        return Some(call);
     }
     let ty = check_binary_op("/", &t_lhs, &t_rhs, true, type_ctx, span, errors);
     Some(TypedExpr::Div(
+        Box::new(t_lhs),
+        Box::new(t_rhs),
+        ty,
+        span.clone(),
+    ))
+}
+
+fn type_check_bitwise_binop<'a>(
+    scopes: &mut ScopeStack,
+    errors: &mut Vec<SemanticError>,
+    type_ctx: &TypeCtx<'a>,
+    op_str: &str,
+    method: &str,
+    ctor: fn(Box<TypedExpr>, Box<TypedExpr>, Type, Span) -> TypedExpr,
+    lhs: &Expr,
+    rhs: &Expr,
+    span: &Span,
+) -> Option<TypedExpr> {
+    let t_lhs = type_check_expr(scopes, errors, type_ctx, lhs)?;
+    let pre_rhs_moves = scopes.snapshot_moves();
+    let t_rhs = type_check_expr(scopes, errors, type_ctx, rhs)?;
+    if crate::sanal::compat::is_diverging_expr(&t_rhs) {
+        scopes.restore_moves(&pre_rhs_moves);
+    }
+    if let Some(call) =
+        try_type_check_overloaded_binop(&t_lhs, &t_rhs, method, scopes, errors, type_ctx, span)
+    {
+        return Some(call);
+    }
+    let ty = check_binary_op(op_str, &t_lhs, &t_rhs, false, type_ctx, span, errors);
+    Some(ctor(
         Box::new(t_lhs),
         Box::new(t_rhs),
         ty,
@@ -332,19 +528,17 @@ pub fn type_check_pipe<'a>(
     rhs: &Expr,
     span: &Span,
 ) -> Option<TypedExpr> {
-    let t_lhs = type_check_expr(scopes, errors, type_ctx, lhs)?;
-    let pre_rhs_moves = scopes.snapshot_moves();
-    let t_rhs = type_check_expr(scopes, errors, type_ctx, rhs)?;
-    if crate::sanal::compat::is_diverging_expr(&t_rhs) {
-        scopes.restore_moves(&pre_rhs_moves);
-    }
-    let ty = check_binary_op("|", &t_lhs, &t_rhs, false, type_ctx, span, errors);
-    Some(TypedExpr::Pipe(
-        Box::new(t_lhs),
-        Box::new(t_rhs),
-        ty,
-        span.clone(),
-    ))
+    type_check_bitwise_binop(
+        scopes,
+        errors,
+        type_ctx,
+        "|",
+        "bitor",
+        TypedExpr::Pipe,
+        lhs,
+        rhs,
+        span,
+    )
 }
 
 pub fn type_check_ampersand<'a>(
@@ -355,19 +549,17 @@ pub fn type_check_ampersand<'a>(
     rhs: &Expr,
     span: &Span,
 ) -> Option<TypedExpr> {
-    let t_lhs = type_check_expr(scopes, errors, type_ctx, lhs)?;
-    let pre_rhs_moves = scopes.snapshot_moves();
-    let t_rhs = type_check_expr(scopes, errors, type_ctx, rhs)?;
-    if crate::sanal::compat::is_diverging_expr(&t_rhs) {
-        scopes.restore_moves(&pre_rhs_moves);
-    }
-    let ty = check_binary_op("&", &t_lhs, &t_rhs, false, type_ctx, span, errors);
-    Some(TypedExpr::Ampersand(
-        Box::new(t_lhs),
-        Box::new(t_rhs),
-        ty,
-        span.clone(),
-    ))
+    type_check_bitwise_binop(
+        scopes,
+        errors,
+        type_ctx,
+        "&",
+        "bitand",
+        TypedExpr::Ampersand,
+        lhs,
+        rhs,
+        span,
+    )
 }
 
 pub fn type_check_caret<'a>(
@@ -378,19 +570,17 @@ pub fn type_check_caret<'a>(
     rhs: &Expr,
     span: &Span,
 ) -> Option<TypedExpr> {
-    let t_lhs = type_check_expr(scopes, errors, type_ctx, lhs)?;
-    let pre_rhs_moves = scopes.snapshot_moves();
-    let t_rhs = type_check_expr(scopes, errors, type_ctx, rhs)?;
-    if crate::sanal::compat::is_diverging_expr(&t_rhs) {
-        scopes.restore_moves(&pre_rhs_moves);
-    }
-    let ty = check_binary_op("^", &t_lhs, &t_rhs, false, type_ctx, span, errors);
-    Some(TypedExpr::Caret(
-        Box::new(t_lhs),
-        Box::new(t_rhs),
-        ty,
-        span.clone(),
-    ))
+    type_check_bitwise_binop(
+        scopes,
+        errors,
+        type_ctx,
+        "^",
+        "bitxor",
+        TypedExpr::Caret,
+        lhs,
+        rhs,
+        span,
+    )
 }
 
 pub fn type_check_shl<'a>(
@@ -401,19 +591,17 @@ pub fn type_check_shl<'a>(
     rhs: &Expr,
     span: &Span,
 ) -> Option<TypedExpr> {
-    let t_lhs = type_check_expr(scopes, errors, type_ctx, lhs)?;
-    let pre_rhs_moves = scopes.snapshot_moves();
-    let t_rhs = type_check_expr(scopes, errors, type_ctx, rhs)?;
-    if crate::sanal::compat::is_diverging_expr(&t_rhs) {
-        scopes.restore_moves(&pre_rhs_moves);
-    }
-    let ty = check_binary_op("<<", &t_lhs, &t_rhs, false, type_ctx, span, errors);
-    Some(TypedExpr::Shl(
-        Box::new(t_lhs),
-        Box::new(t_rhs),
-        ty,
-        span.clone(),
-    ))
+    type_check_bitwise_binop(
+        scopes,
+        errors,
+        type_ctx,
+        "<<",
+        "shl",
+        TypedExpr::Shl,
+        lhs,
+        rhs,
+        span,
+    )
 }
 
 pub fn type_check_shr<'a>(
@@ -424,19 +612,17 @@ pub fn type_check_shr<'a>(
     rhs: &Expr,
     span: &Span,
 ) -> Option<TypedExpr> {
-    let t_lhs = type_check_expr(scopes, errors, type_ctx, lhs)?;
-    let pre_rhs_moves = scopes.snapshot_moves();
-    let t_rhs = type_check_expr(scopes, errors, type_ctx, rhs)?;
-    if crate::sanal::compat::is_diverging_expr(&t_rhs) {
-        scopes.restore_moves(&pre_rhs_moves);
-    }
-    let ty = check_binary_op(">>", &t_lhs, &t_rhs, false, type_ctx, span, errors);
-    Some(TypedExpr::Shr(
-        Box::new(t_lhs),
-        Box::new(t_rhs),
-        ty,
-        span.clone(),
-    ))
+    type_check_bitwise_binop(
+        scopes,
+        errors,
+        type_ctx,
+        ">>",
+        "shr",
+        TypedExpr::Shr,
+        lhs,
+        rhs,
+        span,
+    )
 }
 
 pub fn type_check_mod<'a>(
@@ -452,6 +638,11 @@ pub fn type_check_mod<'a>(
     let t_rhs = type_check_expr(scopes, errors, type_ctx, rhs)?;
     if crate::sanal::compat::is_diverging_expr(&t_rhs) {
         scopes.restore_moves(&pre_rhs_moves);
+    }
+    if let Some(call) =
+        try_type_check_overloaded_binop(&t_lhs, &t_rhs, "rem", scopes, errors, type_ctx, span)
+    {
+        return Some(call);
     }
     let ty = check_binary_op("%", &t_lhs, &t_rhs, true, type_ctx, span, errors);
     Some(TypedExpr::Mod(
@@ -470,6 +661,11 @@ pub fn type_check_neg<'a>(
     span: &Span,
 ) -> Option<TypedExpr> {
     let t_val = type_check_expr(scopes, errors, type_ctx, val)?;
+    if let Some(call) =
+        try_type_check_overloaded_unop(&t_val, "neg", scopes, errors, type_ctx, span)
+    {
+        return Some(call);
+    }
     let ty = type_ctx.infer.borrow_mut().probe(t_val.ty());
 
     if !matches!(ty, Type::Int | Type::I32 | Type::Float | Type::F32 | Type::Generic(_) | Type::Infer(_)) {
@@ -494,6 +690,11 @@ pub fn type_check_not<'a>(
     span: &Span,
 ) -> Option<TypedExpr> {
     let t_val = type_check_expr(scopes, errors, type_ctx, val)?;
+    if let Some(call) =
+        try_type_check_overloaded_unop(&t_val, "not", scopes, errors, type_ctx, span)
+    {
+        return Some(call);
+    }
 
     if t_val.ty() != Type::Bool {
         errors.push(SemanticError {
@@ -613,6 +814,60 @@ pub fn type_check_less_equal<'a>(
     ))
 }
 
+fn try_lower_equality_trait_call<'a>(
+    t_lhs: TypedExpr,
+    t_rhs: TypedExpr,
+    negate: bool,
+    type_ctx: &TypeCtx<'a>,
+    span: &Span,
+    errors: &mut Vec<SemanticError>,
+) -> Result<TypedExpr, (TypedExpr, TypedExpr)> {
+    let l_ty = type_ctx.infer.borrow_mut().resolve(t_lhs.ty());
+    let r_ty = type_ctx.infer.borrow_mut().resolve(t_rhs.ty());
+
+    let is_builtin_str = matches!(
+        l_ty,
+        Type::Obj("String") | Type::Obj("std_string_String")
+    );
+    if is_builtin_str || l_ty != r_ty {
+        return Err((t_lhs, t_rhs));
+    }
+
+    let type_name = match l_ty {
+        Type::Obj(name) | Type::Enum(name) => name,
+        _ => return Err((t_lhs, t_rhs)),
+    };
+
+    if let Some(eq_fn) = lookup_struct_method_fn(type_ctx, type_name, "eq") {
+        let ref_ty = Type::Ref(crate::ast::intern_type(l_ty));
+        let lhs_ref = TypedExpr::Ref(Box::new(t_lhs), false, ref_ty, span.clone());
+        let rhs_ref = TypedExpr::Ref(Box::new(t_rhs), false, ref_ty, span.clone());
+        let eq_call = TypedExpr::Call(
+            eq_fn.name.clone(),
+            vec![lhs_ref, rhs_ref],
+            Type::Bool,
+            span.clone(),
+        );
+        if negate {
+            return Ok(TypedExpr::Not(Box::new(eq_call), span.clone()));
+        }
+        return Ok(eq_call);
+    }
+
+    if matches!(l_ty, Type::Obj(_)) {
+        errors.push(SemanticError {
+            code: "E0369",
+            message: format!("Binary operation `{}` cannot be applied to type `{type_name}`", if negate { "!=" } else { "==" }),
+            label: format!("`{type_name}` does not implement `PartialEq`"),
+            secondary_label: None,
+            help: Some(format!("Implement `PartialEq` for `{type_name}` or add `#[derive(PartialEq)]`")),
+            span: span.clone(),
+        });
+    }
+
+    Err((t_lhs, t_rhs))
+}
+
 pub fn type_check_equal<'a>(
     scopes: &mut ScopeStack,
     errors: &mut Vec<SemanticError>,
@@ -630,11 +885,14 @@ pub fn type_check_equal<'a>(
 
     check_equality_operands(t_lhs.ty(), t_rhs.ty(), type_ctx, span, errors);
 
-    Some(TypedExpr::Equal(
-        Box::new(t_lhs),
-        Box::new(t_rhs),
-        span.clone(),
-    ))
+    match try_lower_equality_trait_call(t_lhs, t_rhs, false, type_ctx, span, errors) {
+        Ok(call_expr) => Some(call_expr),
+        Err((t_lhs, t_rhs)) => Some(TypedExpr::Equal(
+            Box::new(t_lhs),
+            Box::new(t_rhs),
+            span.clone(),
+        )),
+    }
 }
 
 pub fn type_check_not_equal<'a>(
@@ -654,11 +912,14 @@ pub fn type_check_not_equal<'a>(
 
     check_equality_operands(t_lhs.ty(), t_rhs.ty(), type_ctx, span, errors);
 
-    Some(TypedExpr::NotEqual(
-        Box::new(t_lhs),
-        Box::new(t_rhs),
-        span.clone(),
-    ))
+    match try_lower_equality_trait_call(t_lhs, t_rhs, true, type_ctx, span, errors) {
+        Ok(call_expr) => Some(call_expr),
+        Err((t_lhs, t_rhs)) => Some(TypedExpr::NotEqual(
+            Box::new(t_lhs),
+            Box::new(t_rhs),
+            span.clone(),
+        )),
+    }
 }
 
 pub fn type_check_and<'a>(
@@ -747,4 +1008,192 @@ pub fn type_check_or<'a>(
         Box::new(t_rhs),
         span.clone(),
     ))
+}
+
+fn check_compound_assign_lhs_mutability<'a>(
+    lhs: &Expr,
+    t_lhs: &TypedExpr,
+    scopes: &mut ScopeStack,
+    errors: &mut Vec<SemanticError>,
+    type_ctx: &TypeCtx<'a>,
+    span: &Span,
+) {
+    let lhs_ty = type_ctx.infer.borrow_mut().probe(t_lhs.ty());
+    if matches!(lhs_ty, Type::Ref(_)) {
+        errors.push(SemanticError {
+            code: "E0596",
+            message: "Cannot use compound assignment through an immutable reference".to_string(),
+            label: "Immutable reference".to_string(),
+            secondary_label: None,
+            help: None,
+            span: span.clone(),
+        });
+        return;
+    }
+
+    if let Some(root_var) = crate::sanal::compat::extract_root_var(t_lhs) {
+        let borrow_path = crate::sanal::objects::fields::expr_projection_path(lhs)
+            .unwrap_or_else(|| root_var.to_string());
+        if let Some((_, holder)) = scopes.active_borrow_including_projections(&borrow_path) {
+            errors.push(SemanticError {
+                code: "E0506",
+                message: format!(
+                    "Cannot mutate `{borrow_path}` because it is borrowed by `{holder}`"
+                ),
+                label: "Mutation occurs while borrowed".to_string(),
+                secondary_label: None,
+                help: None,
+                span: span.clone(),
+            });
+        }
+        let is_mut_through_ref = matches!(lhs_ty, Type::MutRef(_))
+            || matches!(t_lhs, TypedExpr::Deref(inner, _, _) if matches!(type_ctx.infer.borrow_mut().probe(inner.ty()), Type::MutRef(_)));
+        if !is_mut_through_ref {
+            if let Some(info) = scopes.lookup(root_var) {
+                let is_root_mut_ref = matches!(
+                    type_ctx.infer.borrow_mut().probe(info.ty),
+                    Type::MutRef(_)
+                );
+                if !info.is_mutable && !is_root_mut_ref {
+                    errors.push(SemanticError {
+                        code: "E0382",
+                        message: format!(
+                            "Cannot mutate immutable variable `{root_var}` via compound assignment"
+                        ),
+                        label: format!("Variable `{root_var}` is immutable"),
+                        secondary_label: None,
+                        help: Some(format!("Consider declaring `{root_var}` as `let mut {root_var}`")),
+                        span: span.clone(),
+                    });
+                }
+            }
+        }
+        scopes.mark_active(root_var);
+    } else {
+        type_ctx.check_static_lvalue_mutable(t_lhs, "E0596", errors, span);
+    }
+}
+
+/// Type checks compound assignment (`+=`, `-=`, `*=`, `/=`), preferring an
+/// overloaded `{Add,Sub,Mul,Div}Assign` method on structs before falling back
+/// to desugared primitive assignment.
+pub fn type_check_compound_assign<'a>(
+    scopes: &mut ScopeStack,
+    errors: &mut Vec<SemanticError>,
+    type_ctx: &TypeCtx<'a>,
+    op: AssignOp,
+    lhs: &Expr,
+    rhs: &Expr,
+    span: &Span,
+) -> Option<TypedExpr> {
+    let (method, bin_ctor): (&str, fn(Box<Expr>, Box<Expr>, Span) -> Expr) = match op {
+        AssignOp::Add => ("add_assign", Expr::Add),
+        AssignOp::Sub => ("sub_assign", Expr::Sub),
+        AssignOp::Mul => ("mul_assign", Expr::Mul),
+        AssignOp::Div => ("div_assign", Expr::Div),
+        AssignOp::Rem => ("rem_assign", Expr::Mod),
+        AssignOp::BitAnd => ("bitand_assign", Expr::Ampersand),
+        AssignOp::BitOr => ("bitor_assign", Expr::Pipe),
+        AssignOp::BitXor => ("bitxor_assign", Expr::Caret),
+        AssignOp::Shl => ("shl_assign", Expr::Shl),
+        AssignOp::Shr => ("shr_assign", Expr::Shr),
+    };
+
+    let saved_moves = scopes.snapshot_moves();
+    let mut probe_errors = Vec::new();
+    let probe_lhs = type_check_expr(scopes, &mut probe_errors, type_ctx, lhs);
+    let overloaded_fn = probe_lhs
+        .as_ref()
+        .and_then(|tl| extract_struct_name_from_ty(type_ctx, tl.ty()))
+        .and_then(|sname| lookup_struct_method_fn(type_ctx, sname, method));
+
+    if let (Some(mut t_lhs), Some(fn_info)) = (probe_lhs, overloaded_fn) {
+        errors.extend(probe_errors);
+        let pre_rhs_moves = scopes.snapshot_moves();
+        let t_rhs = type_check_expr(scopes, errors, type_ctx, rhs)?;
+        if crate::sanal::compat::is_diverging_expr(&t_rhs) {
+            scopes.restore_moves(&pre_rhs_moves);
+        }
+
+        if let Some(first_param) = fn_info.params.first() {
+            let expected_self = type_ctx.infer.borrow_mut().probe(first_param.ty);
+            let actual_lhs = type_ctx.infer.borrow_mut().probe(t_lhs.ty());
+            if matches!(expected_self, Type::MutRef(_)) {
+                check_compound_assign_lhs_mutability(lhs, &t_lhs, scopes, errors, type_ctx, span);
+                if !matches!(actual_lhs, Type::MutRef(_) | Type::Ref(_)) {
+                    let lhs_span = t_lhs.span();
+                    t_lhs = TypedExpr::Ref(
+                        Box::new(t_lhs),
+                        true,
+                        Type::MutRef(crate::ast::intern_type(actual_lhs)),
+                        lhs_span,
+                    );
+                }
+            } else if matches!(expected_self, Type::Ref(_))
+                && !matches!(actual_lhs, Type::MutRef(_) | Type::Ref(_))
+            {
+                let lhs_span = t_lhs.span();
+                t_lhs = TypedExpr::Ref(
+                    Box::new(t_lhs),
+                    false,
+                    Type::Ref(crate::ast::intern_type(actual_lhs)),
+                    lhs_span,
+                );
+            }
+        }
+
+        return Some(finish_overloaded_op_call(
+            fn_info,
+            vec![t_lhs, t_rhs],
+            scopes,
+            errors,
+            type_ctx,
+            span,
+        ));
+    }
+
+    scopes.restore_moves(&saved_moves);
+    let desugared_rhs = bin_ctor(Box::new(lhs.clone()), Box::new(rhs.clone()), span.clone());
+    match lhs {
+        Expr::Ident(name, _) => {
+            crate::sanal::vars::type_check_assign(scopes, errors, type_ctx, name, &desugared_rhs, span)
+        }
+        Expr::FieldAccess(obj, field, _) => crate::sanal::objects::type_check_field_assign(
+            scopes,
+            errors,
+            type_ctx,
+            obj,
+            field,
+            &desugared_rhs,
+            span,
+        ),
+        Expr::IndexAccess(target, idx, _) => crate::sanal::objects::indexing::type_check_index_assign(
+            scopes,
+            errors,
+            type_ctx,
+            target,
+            idx,
+            &desugared_rhs,
+            span,
+        ),
+        Expr::Deref(inner, _) => crate::sanal::refs::type_check_deref_assign(
+            scopes,
+            errors,
+            type_ctx,
+            inner,
+            &desugared_rhs,
+            span,
+        ),
+        _ => {
+            errors.push(SemanticError {
+                code: "E0070",
+                message: "Invalid left-hand side of compound assignment".to_string(),
+                label: "Expected assignable place".to_string(),
+                secondary_label: None,
+                help: None,
+                span: span.clone(),
+            });
+            None
+        }
+    }
 }

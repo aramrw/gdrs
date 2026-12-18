@@ -13,10 +13,16 @@ pub enum Token {
     Let,
     #[token("mut")]
     Mut,
+    #[token("const")]
+    Const,
+    #[token("static")]
+    Static,
     #[token("=")]
     Assign,
     #[token("+")]
     Plus,
+    #[token("..=")]
+    DotDotEq,
     #[token("..")]
     DotDot,
     #[token("-")]
@@ -33,6 +39,18 @@ pub enum Token {
     StarEqual,
     #[token("/=")]
     SlashEqual,
+    #[token("%=")]
+    PercentEqual,
+    #[token("&=")]
+    AmpersandEqual,
+    #[token("|=")]
+    PipeEqual,
+    #[token("^=")]
+    CaretEqual,
+    #[token("<<=")]
+    ShlEqual,
+    #[token(">>=")]
+    ShrEqual,
     #[token("%")]
     Percent,
     #[token(">")]
@@ -81,13 +99,24 @@ pub enum Token {
     Continue,
     #[token("else")]
     Else,
+    #[token("elif")]
+    Elif,
+    #[token("move")]
+    Move,
 
     #[regex("[a-zA-Z_][a-zA-Z0-9_]*", |lex| lex.slice().to_string())]
     Ident(String),
-    #[regex(r"[0-9]+\.[0-9]+", |lex| lex.slice().to_string())]
+    #[regex(r"[0-9][0-9_]*\.[0-9][0-9_]*([eE][+-]?[0-9][0-9_]*)?", |lex| lex.slice().chars().filter(|c| *c != '_').collect::<String>())]
+    #[regex(r"[0-9][0-9_]*[eE][+-]?[0-9][0-9_]*", |lex| lex.slice().chars().filter(|c| *c != '_').collect::<String>())]
     Float(String),
-    #[regex(r"0[xX][0-9a-fA-F]+", |lex| i64::from_str_radix(&lex.slice()[2..], 16).unwrap_or_else(|_| u64::from_str_radix(&lex.slice()[2..], 16).map(|u| u as i64).unwrap_or(0)))]
-    #[regex("[0-9]+", |lex| lex.slice().parse::<i64>().unwrap())]
+    #[regex(r"0[xX][0-9a-fA-F][0-9a-fA-F_]*", |lex| {
+        let s: String = lex.slice()[2..].chars().filter(|c| *c != '_').collect();
+        i64::from_str_radix(&s, 16).unwrap_or_else(|_| u64::from_str_radix(&s, 16).map(|u| u as i64).unwrap_or(0))
+    })]
+    #[regex("[0-9][0-9_]*", |lex| {
+        let s: String = lex.slice().chars().filter(|c| *c != '_').collect();
+        s.parse::<i64>().unwrap_or_else(|_| s.parse::<u64>().map(|u| u as i64).unwrap_or(0))
+    })]
     Int(i64),
 
     // Catch newlines and count the spaces immediately after them
@@ -124,8 +153,12 @@ pub enum Token {
 
     #[regex(r#""([^"\\]|\\.)*""#, |lex| lex.slice().to_string())]
     String(String),
+    #[regex(r#"b'([^'\\]|\\([nrt\\'\"0]|x[0-9a-fA-F]{2}))'"#, |lex| parse_byte_literal(lex.slice()))]
+    Byte(u8),
     #[token("while")]
     While,
+    #[token("loop")]
+    Loop,
     #[token("for")]
     For,
     #[token("in")]
@@ -138,6 +171,20 @@ pub enum Token {
     TypeI64,
     #[token("i32")]
     TypeI32,
+    #[token("i16")]
+    TypeI16,
+    #[token("i8")]
+    TypeI8,
+    #[token("u64")]
+    TypeU64,
+    #[token("u32")]
+    TypeU32,
+    #[token("u16")]
+    TypeU16,
+    #[token("usize")]
+    TypeUsize,
+    #[token("isize")]
+    TypeIsize,
     #[token("f64")]
     TypeFloat,
     #[token("f32")]
@@ -148,12 +195,6 @@ pub enum Token {
     TypeString,
     #[token("str")]
     TypeStr,
-    #[token("rc")]
-    TypeRc,
-    #[token("arc")]
-    TypeArc,
-    #[regex(r"[a-zA-Z_][a-zA-Z0-9_]*!", |lex| lex.slice()[..lex.slice().len() - 1].to_string())]
-    MacroIdent(String),
 
     #[token("[")]
     LBracket,
@@ -161,6 +202,12 @@ pub enum Token {
     RBracket,
     #[token(";")]
     Semicolon,
+    #[token("pub")]
+    Pub,
+    #[token("crate")]
+    Crate,
+    #[token("super")]
+    Super,
 
     #[token("obj")]
     Obj,
@@ -207,6 +254,12 @@ pub type Span = std::ops::Range<usize>;
 pub enum Type {
     Int,
     I32,
+    I16,
+    I8,
+    U64,
+    U32,
+    U16,
+    U8,
     Float,
     F32,
     Bool,
@@ -221,31 +274,60 @@ pub enum Type {
     Tuple(&'static [Type]),
     Slice(&'static Type),
     Vec(&'static Type),
+    Box(&'static Type),
     Rc(&'static Type),
     Arc(&'static Type),
+    FnPtr(&'static [Type], &'static Type),
     Void,
     Ptr(&'static Type),
     Ref(&'static Type),
     MutRef(&'static Type),
+    /// Poison type produced after an error to suppress cascading diagnostics.
+    Error,
     /// Internal compiler inference variable used only during semantic analysis.
     Infer(u32),
 }
 
 impl Type {
+    pub fn is_integer(&self) -> bool {
+        matches!(
+            self,
+            Type::Int | Type::I32 | Type::I16 | Type::I8 | Type::U64 | Type::U32 | Type::U16 | Type::U8
+        )
+    }
+
+    pub fn is_signed_integer(&self) -> bool {
+        matches!(self, Type::Int | Type::I32 | Type::I16 | Type::I8)
+    }
+
+    pub fn is_unsigned_integer(&self) -> bool {
+        matches!(self, Type::U64 | Type::U32 | Type::U16 | Type::U8)
+    }
+
+    pub fn is_float(&self) -> bool {
+        matches!(self, Type::Float | Type::F32)
+    }
+
+    pub fn is_numeric(&self) -> bool {
+        self.is_integer() || self.is_float()
+    }
+
     pub fn is_copy(&self) -> bool {
+        if self.is_numeric() {
+            return true;
+        }
         match self {
-            Type::Int
-            | Type::I32
-            | Type::Float
-            | Type::F32
-            | Type::Bool
+            Type::Bool
             | Type::Str
             | Type::Unit
             | Type::Void
             | Type::Ptr(_)
             | Type::Ref(_)
-            | Type::MutRef(_) => true,
+            | Type::MutRef(_)
+            | Type::Slice(_)
+            | Type::FnPtr(_, _) => true,
             Type::Tuple(tys) => tys.iter().all(|t| t.is_copy()),
+            Type::Array(elem, _) => elem.is_copy(),
             _ => false,
         }
     }
@@ -279,17 +361,54 @@ pub fn normalize_type_name(name: &str) -> String {
     let lower = name.to_lowercase();
     match lower.as_str() {
         "float" | "f64" => "f64".to_string(),
-        "f32" | "F32" => "f32".to_string(),
+        "f32" => "f32".to_string(),
         "i64" | "int" => "i64".to_string(),
-        "i32" | "I32" => "i32".to_string(),
-        "bool" | "Bool" | "boolean" => "bool".to_string(),
+        "i32" => "i32".to_string(),
+        "i16" => "i16".to_string(),
+        "i8" => "i8".to_string(),
+        "u64" | "uint" | "usize" => "u64".to_string(),
+        "u32" => "u32".to_string(),
+        "u16" => "u16".to_string(),
+        "u8" | "byte" => "u8".to_string(),
+        "isize" => "i64".to_string(),
+        "bool" | "boolean" => "bool".to_string(),
         "string" | "str" => "str".to_string(),
-        "void" | "Void" => "void".to_string(),
-        "none" | "None" => "none".to_string(),
-        "some" | "Some" => "some".to_string(),
-        "err" | "Err" => "err".to_string(),
-        "ok" | "Ok" => "ok".to_string(),
+        "void" => "void".to_string(),
+        "none" => "none".to_string(),
+        "some" => "some".to_string(),
+        "err" => "err".to_string(),
+        "ok" => "ok".to_string(),
         _ => lower,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Visibility {
+    #[default]
+    Private,
+    Pub,
+    PubCrate,
+    PubSuper,
+}
+
+/// Checks whether an item declared in `decl_mod` with `vis` is visible from `caller_mod`.
+pub fn is_visible(vis: Visibility, decl_mod: &[String], caller_mod: &[String]) -> bool {
+    match vis {
+        Visibility::Pub => true,
+        Visibility::Private => caller_mod.starts_with(decl_mod),
+        Visibility::PubSuper => {
+            let parent = if decl_mod.is_empty() {
+                &[]
+            } else {
+                &decl_mod[..decl_mod.len() - 1]
+            };
+            caller_mod.starts_with(parent)
+        }
+        Visibility::PubCrate => {
+            let decl_is_std = decl_mod.first().map(|s| s.as_str()) == Some("std");
+            let caller_is_std = caller_mod.first().map(|s| s.as_str()) == Some("std");
+            decl_is_std == caller_is_std
+        }
     }
 }
 
@@ -304,6 +423,7 @@ pub struct Attribute {
 pub struct FieldDecl {
     pub name: String,
     pub ty: Type,
+    pub vis: Visibility,
     pub attributes: Vec<Attribute>,
     pub span: Span,
 }
@@ -312,6 +432,8 @@ pub struct FieldDecl {
 pub struct StructDecl {
     pub name: String,
     pub fields: Vec<FieldDecl>,
+    pub vis: Visibility,
+    pub module_path: Vec<String>,
     pub attributes: Vec<Attribute>,
     pub where_clause: Option<WhereClause>,
     pub span: Span,
@@ -329,6 +451,8 @@ pub struct EnumVariantDecl {
 pub struct EnumDecl {
     pub name: String,
     pub variants: Vec<EnumVariantDecl>,
+    pub vis: Visibility,
+    pub module_path: Vec<String>,
     pub attributes: Vec<Attribute>,
     pub where_clause: Option<WhereClause>,
     pub span: Span,
@@ -341,6 +465,17 @@ pub struct ImplDecl {
     pub methods: Vec<FuncDecl>,
     pub where_clause: Option<WhereClause>,
     pub span: Span,
+}
+
+/// Converts an `impl` target name (including `&T` / `&mut T`) into its method symbol prefix.
+pub fn impl_method_prefix(target_type: &str) -> String {
+    if let Some(base) = target_type.strip_prefix("&mut ") {
+        format!("__mutref_{base}")
+    } else if let Some(base) = target_type.strip_prefix('&') {
+        format!("__ref_{base}")
+    } else {
+        target_type.to_string()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -373,6 +508,40 @@ pub enum TypedTuplePattern {
 }
 
 #[derive(Debug, Clone)]
+pub struct StructPatternField {
+    pub field_name: String,
+    pub binding_name: String,
+    pub is_mutable: bool,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct StructPattern {
+    pub struct_path: String,
+    pub fields: Vec<StructPatternField>,
+    pub has_rest: bool,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct TypedStructPatternField {
+    pub field_name: String,
+    pub binding_name: String,
+    pub is_mutable: bool,
+    pub ty: Type,
+    pub offset: u32,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct TypedStructPattern {
+    pub struct_name: String,
+    pub bindings: Vec<TypedStructPatternField>,
+    pub dropped_fields: Vec<(String, Type, u32)>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
 pub enum Expr {
     Int(i64, Span),
     Float(f64, Span),
@@ -400,14 +569,16 @@ pub enum Expr {
 
     Let(String, Option<Type>, bool, Box<Expr>, Span),
     LetTuple(TuplePattern, Option<Type>, Box<Expr>, Span),
+    LetStruct(StructPattern, Option<Type>, Box<Expr>, Span),
     Block(Vec<Expr>, Span),
     Unsafe(Vec<Expr>, Span),
     Assign(String, Box<Expr>, Span),
     While(Box<Expr>, Box<Expr>, Span),
+    Loop(Box<Expr>, Span),
     If(Box<Expr>, Box<Expr>, Span),
     IfElse(Box<Expr>, Box<Expr>, Box<Expr>, Span),
     Return(Option<Box<Expr>>, Span),
-    Break(Span),
+    Break(Option<Box<Expr>>, Span),
     Continue(Span),
     MacroCall(String, Vec<Expr>, Span),
     Call(String, Vec<Expr>, Span),
@@ -430,29 +601,91 @@ pub enum Expr {
 
     EnumConstruct(String, String, Vec<Expr>, Span),
     Match(Box<Expr>, Vec<MatchArm>, Span),
+    LetElse {
+        variant_name: String,
+        bindings: Vec<(String, bool)>,
+        target: Box<Expr>,
+        else_body: Vec<Expr>,
+        span: Span,
+    },
     Ref(Box<Expr>, bool, Span),
     Deref(Box<Expr>, Span),
     DerefAssign(Box<Expr>, Box<Expr>, Span),
-    Closure(Vec<String>, Box<Expr>, Span),
+    Closure(bool, Vec<String>, Box<Expr>, Span),
+    CompoundAssign(AssignOp, Box<Expr>, Box<Expr>, Span),
     Cast(Box<Expr>, Type, Span),
-    Range(Box<Expr>, Box<Expr>, Span),
+    Range(Box<Expr>, Box<Expr>, bool, Span),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssignOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
 }
 
 #[derive(Debug, Clone)]
 pub struct MatchArm {
     pub variant_name: String,
     pub bindings: Vec<String>,
+    pub alt_patterns: Vec<(String, Vec<String>)>,
+    pub guard: Option<Box<Expr>>,
     pub body: Vec<Expr>,
     pub span: Span,
+}
+
+impl MatchArm {
+    pub fn simple(variant_name: String, bindings: Vec<String>, body: Vec<Expr>, span: Span) -> Self {
+        Self {
+            variant_name,
+            bindings,
+            alt_patterns: Vec::new(),
+            guard: None,
+            body,
+            span,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct TypedMatchArm {
     pub variant_name: String,
     pub tag: i64,
+    pub alt_tags: Vec<i64>,
+    pub is_wildcard: bool,
     pub bindings: Vec<(String, Type)>,
+    pub guard: Option<Box<TypedExpr>>,
     pub body: Vec<TypedExpr>,
     pub span: Span,
+}
+
+impl TypedMatchArm {
+    pub fn simple(
+        variant_name: String,
+        tag: i64,
+        is_wildcard: bool,
+        bindings: Vec<(String, Type)>,
+        body: Vec<TypedExpr>,
+        span: Span,
+    ) -> Self {
+        Self {
+            variant_name,
+            tag,
+            alt_tags: Vec::new(),
+            is_wildcard,
+            bindings,
+            guard: None,
+            body,
+            span,
+        }
+    }
 }
 
 impl Expr {
@@ -484,14 +717,16 @@ impl Expr {
             Expr::Neg(_, s) | Expr::Not(_, s) => s.clone(),
             Expr::Let(_, _, _, _, s) => s.clone(),
             Expr::LetTuple(_, _, _, s) => s.clone(),
+            Expr::LetStruct(_, _, _, s) => s.clone(),
             Expr::Block(_, s) => s.clone(),
             Expr::Unsafe(_, s) => s.clone(),
             Expr::Assign(_, _, s) => s.clone(),
             Expr::While(_, _, s) => s.clone(),
+            Expr::Loop(_, s) => s.clone(),
             Expr::If(_, _, s) => s.clone(),
             Expr::IfElse(_, _, _, s) => s.clone(),
             Expr::Return(_, s) => s.clone(),
-            Expr::Break(s) | Expr::Continue(s) => s.clone(),
+            Expr::Break(_, s) | Expr::Continue(s) => s.clone(),
             Expr::MacroCall(_, _, s) => s.clone(),
             Expr::Call(_, _, s) => s.clone(),
             Expr::ObjInit(_, _, s) => s.clone(),
@@ -503,12 +738,14 @@ impl Expr {
             Expr::IndexAssign(_, _, _, s) => s.clone(),
             Expr::EnumConstruct(_, _, _, s) => s.clone(),
             Expr::Match(_, _, s) => s.clone(),
+            Expr::LetElse { span, .. } => span.clone(),
             Expr::Ref(_, _, s) => s.clone(),
             Expr::Deref(_, s) => s.clone(),
             Expr::DerefAssign(_, _, s) => s.clone(),
-            Expr::Closure(_, _, s) => s.clone(),
+            Expr::Closure(_, _, _, s) => s.clone(),
+            Expr::CompoundAssign(_, _, _, s) => s.clone(),
             Expr::Cast(_, _, s) => s.clone(),
-            Expr::Range(_, _, s) => s.clone(),
+            Expr::Range(_, _, _, s) => s.clone(),
             Expr::Try(_, s) => s.clone(),
         }
     }
@@ -553,14 +790,18 @@ pub enum TypedExpr {
 
     Let(String, bool, Box<TypedExpr>, Type, Span),
     LetTuple(TypedTuplePattern, Type, Box<TypedExpr>, Span),
+    LetStruct(TypedStructPattern, Type, Box<TypedExpr>, Span),
     Block(Vec<TypedExpr>, Type, Span),
     Unsafe(Vec<TypedExpr>, Type, Span),
     Assign(String, Box<TypedExpr>, Span),
+    StaticRef(String, Type, Span),
+    StaticAssign(String, Box<TypedExpr>, Span),
     While(Box<TypedExpr>, Box<TypedExpr>, Span),
+    Loop(Box<TypedExpr>, Type, Span),
     If(Box<TypedExpr>, Box<TypedExpr>, Span),
     IfElse(Box<TypedExpr>, Box<TypedExpr>, Box<TypedExpr>, Type, Span),
     Return(Option<Box<TypedExpr>>, Span),
-    Break(Span),
+    Break(Option<Box<TypedExpr>>, Span),
     Continue(Span),
     MacroCall(String, Vec<TypedExpr>, Type, Span),
     Call(String, Vec<TypedExpr>, Type, Span),
@@ -585,7 +826,7 @@ pub enum TypedExpr {
     DerefAssign(Box<TypedExpr>, Box<TypedExpr>, Span),
     Closure(String, Vec<(String, Type)>, Box<TypedExpr>, Type, Span),
     Cast(Box<TypedExpr>, Type, Span),
-    Range(Box<TypedExpr>, Box<TypedExpr>, Type, Span),
+    Range(Box<TypedExpr>, Box<TypedExpr>, bool, Type, Span),
 }
 
 impl TypedExpr {
@@ -618,10 +859,13 @@ impl TypedExpr {
 
             TypedExpr::String(..) => Type::Str,
             TypedExpr::Ident(_, ty, _)
+            | TypedExpr::StaticRef(_, ty, _)
             | TypedExpr::Let(_, _, _, ty, _)
             | TypedExpr::LetTuple(_, ty, _, _)
+            | TypedExpr::LetStruct(_, ty, _, _)
             | TypedExpr::Block(_, ty, _)
             | TypedExpr::Unsafe(_, ty, _)
+            | TypedExpr::Loop(_, ty, _)
             | TypedExpr::IfElse(_, _, _, ty, _)
             | TypedExpr::MacroCall(_, _, ty, _)
             | TypedExpr::Call(_, _, ty, _)
@@ -634,14 +878,18 @@ impl TypedExpr {
             | TypedExpr::Match(_, _, ty, _)
             | TypedExpr::Ref(_, _, ty, _)
             | TypedExpr::Deref(_, ty, _)
-            | TypedExpr::Closure(_, _, _, ty, _)
             | TypedExpr::Cast(_, ty, _)
-            | TypedExpr::Range(_, _, ty, _)
+            | TypedExpr::Range(_, _, _, ty, _)
             | TypedExpr::DynCall(_, _, _, ty, _) => *ty,
+            TypedExpr::Closure(_, params, _, ret_ty, _) => {
+                let p_tys: Vec<Type> = params.iter().map(|(_, t)| *t).collect();
+                Type::FnPtr(intern_tuple(&p_tys), intern_type(*ret_ty))
+            }
             TypedExpr::CoerceToDyn(_, trait_name, _) => Type::DynTrait(trait_name),
             TypedExpr::CastF32(..) => Type::F32,
             TypedExpr::CastI32(..) => Type::I32,
             TypedExpr::Assign(..)
+            | TypedExpr::StaticAssign(..)
             | TypedExpr::While(..)
             | TypedExpr::If(..)
             | TypedExpr::Return(..)
@@ -657,7 +905,7 @@ impl TypedExpr {
         match self {
             TypedExpr::Int(_, s) => s.clone(),
             TypedExpr::Float(_, s) => s.clone(),
-            TypedExpr::Ident(_, _, s) => s.clone(),
+            TypedExpr::Ident(_, _, s) | TypedExpr::StaticRef(_, _, s) => s.clone(),
             TypedExpr::Bool(_, s) => s.clone(),
             TypedExpr::String(_, s) => s.clone(),
             TypedExpr::Add(_, _, _, s)
@@ -681,13 +929,15 @@ impl TypedExpr {
             TypedExpr::Neg(_, _, s) | TypedExpr::Not(_, s) => s.clone(),
             TypedExpr::Let(_, _, _, _, s) => s.clone(),
             TypedExpr::LetTuple(_, _, _, s) => s.clone(),
+            TypedExpr::LetStruct(_, _, _, s) => s.clone(),
             TypedExpr::Block(_, _, s) => s.clone(),
             TypedExpr::Unsafe(_, _, s) => s.clone(),
-            TypedExpr::Assign(_, _, s) => s.clone(),
+            TypedExpr::Assign(_, _, s) | TypedExpr::StaticAssign(_, _, s) => s.clone(),
             TypedExpr::While(_, _, s) => s.clone(),
+            TypedExpr::Loop(_, _, s) => s.clone(),
             TypedExpr::If(_, _, s) => s.clone(),
             TypedExpr::IfElse(_, _, _, _, s) => s.clone(),
-            TypedExpr::Return(_, s) | TypedExpr::Break(s) | TypedExpr::Continue(s) => s.clone(),
+            TypedExpr::Return(_, s) | TypedExpr::Break(_, s) | TypedExpr::Continue(s) => s.clone(),
             TypedExpr::MacroCall(_, _, _, s) => s.clone(),
             TypedExpr::Call(_, _, _, s) => s.clone(),
             TypedExpr::ObjInit(_, _, _, s) => s.clone(),
@@ -707,7 +957,7 @@ impl TypedExpr {
             TypedExpr::DerefAssign(_, _, s) => s.clone(),
             TypedExpr::Closure(_, _, _, _, s) => s.clone(),
             TypedExpr::Cast(_, _, s) => s.clone(),
-            TypedExpr::Range(_, _, _, s) => s.clone(),
+            TypedExpr::Range(_, _, _, _, s) => s.clone(),
         }
     }
 }
@@ -722,6 +972,9 @@ pub struct ModDecl {
 pub struct UseDecl {
     pub path: Vec<String>,
     pub alias: Option<String>,
+    pub vis: Visibility,
+    pub module_path: Vec<String>,
+    pub resolved_target: String,
     pub span: Span,
 }
 
@@ -729,6 +982,8 @@ pub struct UseDecl {
 pub struct TraitDecl {
     pub name: String,
     pub methods: Vec<FuncDecl>,
+    pub vis: Visibility,
+    pub module_path: Vec<String>,
     pub span: Span,
 }
 
@@ -736,6 +991,8 @@ pub struct TraitDecl {
 pub struct TraitAliasDecl {
     pub name: String,
     pub traits: Vec<String>,
+    pub vis: Visibility,
+    pub module_path: Vec<String>,
     pub span: Span,
 }
 
@@ -743,6 +1000,7 @@ pub struct TraitAliasDecl {
 pub struct WhereClause {
     pub target_param: String,
     pub bounds: Vec<String>,
+    pub predicates: Vec<(String, Vec<String>)>,
     pub span: Span,
 }
 
@@ -752,6 +1010,8 @@ pub struct ExternFnDecl {
     pub c_name: String,
     pub params: Vec<Param>,
     pub return_type: Type,
+    pub vis: Visibility,
+    pub module_path: Vec<String>,
     pub span: Span,
 }
 
@@ -762,17 +1022,62 @@ pub struct ExternDecl {
     pub span: Span,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
+pub struct ConstDecl {
+    pub name: String,
+    pub ty: Type,
+    pub value: Expr,
+    pub vis: Visibility,
+    pub module_path: Vec<String>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct StaticDecl {
+    pub name: String,
+    pub ty: Type,
+    pub is_mut: bool,
+    pub value: Expr,
+    pub vis: Visibility,
+    pub module_path: Vec<String>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum StaticInitVal {
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Str(String),
+    Tuple(Vec<StaticInitVal>),
+    Array(Vec<StaticInitVal>),
+    Struct(String, Vec<(String, StaticInitVal)>),
+}
+
+#[derive(Debug, Clone)]
+pub struct TypedStaticDecl {
+    pub name: String,
+    pub ty: Type,
+    pub is_mut: bool,
+    pub init: StaticInitVal,
+    pub vis: Visibility,
+    pub module_path: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
 pub struct Program {
     pub mods: Vec<ModDecl>,
     pub uses: Vec<UseDecl>,
     pub traits: Vec<TraitDecl>,
     pub trait_aliases: Vec<TraitAliasDecl>,
     pub externs: Vec<ExternDecl>,
+    pub consts: Vec<ConstDecl>,
+    pub statics: Vec<StaticDecl>,
     pub structs: Vec<StructDecl>,
     pub enums: Vec<EnumDecl>,
     pub impls: Vec<ImplDecl>,
     pub functions: Vec<FuncDecl>,
+    pub extern_crate_names: std::collections::HashSet<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -782,6 +1087,10 @@ pub struct FuncDecl {
     pub return_type: Type,
     pub where_clause: Option<WhereClause>,
     pub body: Vec<Expr>, // The indented block of code
+    pub is_track_caller: bool,
+    pub vis: Visibility,
+    pub module_path: Vec<String>,
+    pub is_trait_impl: bool,
 }
 
 #[derive(Debug)]
@@ -789,11 +1098,14 @@ pub struct TypedProgram {
     pub traits: Vec<TraitDecl>,
     pub trait_aliases: Vec<TraitAliasDecl>,
     pub externs: Vec<ExternDecl>,
+    pub statics: Vec<TypedStaticDecl>,
     pub structs: Vec<StructDecl>,
     pub enums: Vec<EnumDecl>,
     pub impls: Vec<ImplDecl>,
     pub functions: Vec<TypedFuncDecl>,
     pub enum_layouts: std::collections::HashMap<String, Vec<(String, i64, Vec<Type>)>>,
+    pub extern_crate_names: std::collections::HashSet<String>,
+    pub extern_import_fns: std::collections::HashSet<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -803,6 +1115,36 @@ pub struct TypedFuncDecl {
     pub return_type: Type,
     pub where_clause: Option<WhereClause>,
     pub body: Vec<TypedExpr>,
+    pub is_track_caller: bool,
+    pub is_std: bool,
+}
+
+/// Parses a single-byte literal token like `b'a'`, `b'\n'`, or `b'\x20'`.
+fn parse_byte_literal(raw: &str) -> u8 {
+    let inner = raw
+        .strip_prefix("b'")
+        .and_then(|s| s.strip_suffix('\''))
+        .unwrap_or("");
+    let mut chars = inner.chars();
+    match chars.next() {
+        Some('\\') => match chars.next() {
+            Some('n') => b'\n',
+            Some('r') => b'\r',
+            Some('t') => b'\t',
+            Some('\\') => b'\\',
+            Some('\'') => b'\'',
+            Some('"') => b'"',
+            Some('0') => 0,
+            Some('x') => {
+                let hex: String = chars.take(2).collect();
+                u8::from_str_radix(&hex, 16).unwrap_or(0)
+            }
+            Some(c) => c as u8,
+            None => 0,
+        },
+        Some(c) => c as u8,
+        None => 0,
+    }
 }
 
 /// Unescapes standard C/Rust escape sequences inside a source string literal.

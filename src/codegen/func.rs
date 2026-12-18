@@ -137,7 +137,7 @@ pub fn compile_func<M: Module>(
 
     let is_drop_impl = func.name.ends_with("_drop");
     let param_tys: Vec<Type> = func.params.iter().map(|p| p.ty).collect();
-    let (sig, fn_abi) = abi_signature_for_fn(
+    let (mut sig, fn_abi) = abi_signature_for_fn(
         module.isa().default_call_conv(),
         &param_tys,
         &func.return_type,
@@ -145,11 +145,17 @@ pub fn compile_func<M: Module>(
         &meta.struct_layouts,
         meta.enum_layouts,
     );
+    if func.is_track_caller {
+        use cranelift_codegen::ir::AbiParam;
+        sig.params.push(AbiParam::new(types::I64));
+        sig.params.push(AbiParam::new(types::I64));
+        sig.params.push(AbiParam::new(types::I64));
+    }
 
     let func_id = match module.get_name(export_name) {
         Some(cranelift_module::FuncOrDataId::Func(id)) => id,
         _ => module
-            .declare_function(export_name, Linkage::Export, &sig)
+            .declare_function(export_name, Linkage::Local, &sig)
             .unwrap(),
     };
 
@@ -217,9 +223,11 @@ pub fn compile_func<M: Module>(
 
         // Owned parameters (and consuming by-value `self` methods) are owned by this function and dropped on exit,
         // unless this function is `Drop::drop`, `fmt`/`to_string`, or a non-consuming trait method.
+        let is_unpacked_call_once = cg.meta.closure_unpacked_call_once_fns.contains(&func.name);
         let track_drop = if param.name == "self" {
             !is_drop_impl
                 && !is_non_consuming_self
+                && !is_unpacked_call_once
                 && !matches!(param.ty, Type::Ref(_) | Type::MutRef(_))
         } else {
             !is_drop_impl
@@ -227,6 +235,14 @@ pub fn compile_func<M: Module>(
         if track_drop {
             cg.track_var_if_droppable(&mut builder, &param.name, &param.ty, true);
         }
+    }
+
+    if func.is_track_caller {
+        cg.current_caller_loc = Some((
+            block_params[param_cursor],
+            block_params[param_cursor + 1],
+            block_params[param_cursor + 2],
+        ));
     }
 
     let is_void = matches!(fn_abi.ret_mode, PassMode::Ignore);
@@ -252,15 +268,18 @@ pub fn compile_func<M: Module>(
         PassMode::Ignore | PassMode::Indirect { .. } => None,
     };
 
+    let mut body_terminated = false;
     let body_len = func.body.len();
     for (idx, expr) in func.body.iter().enumerate() {
         if builder.is_unreachable() {
+            body_terminated = true;
             break;
         }
         cg.push_temp_scope();
         let val = compile_expr(&mut builder, expr, &mut cg, module);
         if builder.is_unreachable() || expr_is_terminator(expr) {
             cg.pop_temp_scope_without_drop();
+            body_terminated = true;
             break;
         }
         let is_last = idx + 1 == body_len;
@@ -284,8 +303,7 @@ pub fn compile_func<M: Module>(
         cg.pop_temp_scope_and_drop(&mut builder, module);
     }
 
-    let is_last_term = func.body.last().map(expr_is_terminator).unwrap_or(false);
-    if !builder.is_unreachable() && !is_last_term {
+    if !builder.is_unreachable() && !body_terminated {
         cg.pop_scope_and_drop(&mut builder, module);
         let scalar_val = ret_var.map(|rv| builder.use_var(rv));
         emit_return_inst(&mut builder, &fn_abi.ret_mode, scalar_val, &cg, module);
@@ -299,7 +317,7 @@ pub fn compile_func<M: Module>(
                 module.clear_context(ctx);
                 return Some(func_id);
             }
-            err => panic!("define_function error: {:?}", err),
+            err => panic!("define_function error in '{}': {:?}", func.name, err),
         }
     }
     module.clear_context(ctx);
@@ -335,22 +353,24 @@ fn collect_addr_taken_expr(expr: &TypedExpr, out: &mut std::collections::HashSet
         | TypedExpr::Shr(l, r, _, _)
         | TypedExpr::IndexAccess(l, r, _, _)
         | TypedExpr::DerefAssign(l, r, _)
-        | TypedExpr::Range(l, r, _, _) => {
+        | TypedExpr::Range(l, r, _, _, _) => {
             collect_addr_taken_expr(l, out);
             collect_addr_taken_expr(r, out);
         }
         TypedExpr::Neg(inner, _, _)
         | TypedExpr::Not(inner, _)
         | TypedExpr::Assign(_, inner, _)
+        | TypedExpr::StaticAssign(_, inner, _)
         | TypedExpr::Let(_, _, inner, _, _)
         | TypedExpr::LetTuple(_, _, inner, _)
+        | TypedExpr::LetStruct(_, _, inner, _)
         | TypedExpr::FieldAccess(inner, _, _, _)
         | TypedExpr::Deref(inner, _, _)
         | TypedExpr::CastF32(inner, _)
         | TypedExpr::CastI32(inner, _)
         | TypedExpr::Cast(inner, _, _)
         | TypedExpr::CoerceToDyn(inner, _, _) => collect_addr_taken_expr(inner, out),
-        TypedExpr::Return(opt, _) => {
+        TypedExpr::Return(opt, _) | TypedExpr::Break(opt, _) => {
             if let Some(inner) = opt {
                 collect_addr_taken_expr(inner, out);
             }
@@ -359,6 +379,9 @@ fn collect_addr_taken_expr(expr: &TypedExpr, out: &mut std::collections::HashSet
             for s in stmts {
                 collect_addr_taken_expr(s, out);
             }
+        }
+        TypedExpr::Loop(b, _, _) => {
+            collect_addr_taken_expr(b, out);
         }
         TypedExpr::While(c, b, _) | TypedExpr::If(c, b, _) => {
             collect_addr_taken_expr(c, out);
@@ -372,6 +395,9 @@ fn collect_addr_taken_expr(expr: &TypedExpr, out: &mut std::collections::HashSet
         TypedExpr::Match(t, arms, _, _) => {
             collect_addr_taken_expr(t, out);
             for arm in arms {
+                if let Some(g) = &arm.guard {
+                    collect_addr_taken_expr(g, out);
+                }
                 for s in &arm.body {
                     collect_addr_taken_expr(s, out);
                 }
@@ -410,9 +436,9 @@ fn collect_addr_taken_expr(expr: &TypedExpr, out: &mut std::collections::HashSet
         TypedExpr::Int(..)
         | TypedExpr::Float(..)
         | TypedExpr::Ident(..)
+        | TypedExpr::StaticRef(..)
         | TypedExpr::Bool(..)
         | TypedExpr::String(..)
-        | TypedExpr::Break(..)
         | TypedExpr::Continue(..) => {}
     }
 }

@@ -10,6 +10,90 @@ use crate::{
     },
 };
 
+fn with_const_span(expr: &TypedExpr, span: Span) -> TypedExpr {
+    match expr {
+        TypedExpr::Int(v, _) => TypedExpr::Int(*v, span),
+        TypedExpr::Float(f, _) => TypedExpr::Float(*f, span),
+        TypedExpr::Bool(b, _) => TypedExpr::Bool(*b, span),
+        TypedExpr::String(s, _) => TypedExpr::String(s.clone(), span),
+        TypedExpr::CastI32(inner, _) => {
+            TypedExpr::CastI32(Box::new(with_const_span(inner, span.clone())), span)
+        }
+        TypedExpr::CastF32(inner, _) => {
+            TypedExpr::CastF32(Box::new(with_const_span(inner, span.clone())), span)
+        }
+        TypedExpr::Cast(inner, ty, _) => {
+            TypedExpr::Cast(Box::new(with_const_span(inner, span.clone())), *ty, span)
+        }
+        other => other.clone(),
+    }
+}
+
+fn lookup_const_ident(
+    name: &str,
+    normalized: &str,
+    type_ctx: &TypeCtx<'_>,
+    errors: &mut Vec<SemanticError>,
+    span: &Span,
+) -> Option<TypedExpr> {
+    let local_key = if !type_ctx.current_module.is_empty() {
+        Some(format!("{}_{}", type_ctx.current_module.join("_"), name))
+    } else {
+        None
+    };
+    let found = local_key
+        .as_ref()
+        .and_then(|k| type_ctx.const_map.get(k))
+        .or_else(|| type_ctx.const_map.get(name))
+        .or_else(|| type_ctx.const_map.get(normalized));
+    let (_, val_expr, vis, decl_mod) = found?;
+    if !crate::ast::is_visible(*vis, decl_mod, &type_ctx.current_module) {
+        let clean = name.rsplit("::").next().unwrap_or(name);
+        errors.push(SemanticError {
+            code: "E0603",
+            message: format!("Constant `{clean}` is private"),
+            label: "Private constant".to_string(),
+            secondary_label: None,
+            help: Some(format!("Mark `{clean}` with `pub const` in its defining module")),
+            span: span.clone(),
+        });
+    }
+    Some(with_const_span(val_expr, span.clone()))
+}
+
+fn lookup_static_ident(
+    name: &str,
+    type_ctx: &TypeCtx<'_>,
+    errors: &mut Vec<SemanticError>,
+    span: &Span,
+) -> Option<TypedExpr> {
+    let (resolved_name, st_ty, is_mut, vis, decl_mod) = type_ctx.resolve_static(name)?;
+    let clean = name.rsplit("::").next().unwrap_or(name);
+    if !crate::ast::is_visible(vis, &decl_mod, &type_ctx.current_module) {
+        errors.push(SemanticError {
+            code: "E0603",
+            message: format!("Static item `{clean}` is private"),
+            label: "Private static item".to_string(),
+            secondary_label: None,
+            help: Some(format!("Mark `{clean}` with `pub static` in its defining module")),
+            span: span.clone(),
+        });
+    }
+    if is_mut && !type_ctx.is_unsafe {
+        errors.push(SemanticError {
+            code: "E0133",
+            message: format!(
+                "Use of mutable static `{clean}` is unsafe and requires an `unsafe:` block"
+            ),
+            label: "Use of mutable static requires `unsafe:`".to_string(),
+            secondary_label: None,
+            help: Some("Wrap this access inside an `unsafe:` block".to_string()),
+            span: span.clone(),
+        });
+    }
+    Some(TypedExpr::StaticRef(resolved_name, st_ty, span.clone()))
+}
+
 pub fn type_check_ident<'a>(
     scopes: &mut ScopeStack,
     errors: &mut Vec<SemanticError>,
@@ -82,12 +166,48 @@ pub fn type_check_ident<'a>(
                 Type::Enum(mangled_enum),
                 span.clone(),
             ))
-        } else if name == "rc"
-            || name == "arc"
-            || type_ctx.fn_map.borrow().contains_key(name)
-            || type_ctx.fn_map.borrow().contains_key(&normalized)
-        {
+        } else if matches!(
+            name,
+            "rc" | "arc" | "box" | "Rc" | "Arc" | "Box"
+        ) || matches!(
+            normalized.as_str(),
+            "std_rc_Rc" | "std_sync_Arc" | "std_boxed_Box"
+        ) {
             Some(TypedExpr::Ident(name.to_string(), Type::Int, span.clone()))
+        } else if let Some(fn_decl) = {
+            let map = type_ctx.fn_map.borrow();
+            map.get(name)
+                .or_else(|| map.get(&normalized))
+                .or_else(|| {
+                    if type_ctx.current_module.is_empty() {
+                        None
+                    } else {
+                        let local_fn = format!("{}_{normalized}", type_ctx.current_module.join("_"));
+                        map.get(&local_fn)
+                    }
+                })
+                .cloned()
+        } {
+            let p_tys: Vec<Type> = fn_decl.params.iter().map(|p| p.ty).collect();
+            let fn_ty = Type::FnPtr(
+                crate::ast::intern_tuple(&p_tys),
+                crate::ast::intern_type(fn_decl.return_type),
+            );
+            Some(TypedExpr::Ident(fn_decl.name, fn_ty, span.clone()))
+        } else if let Some((p_tys, ret_ty)) = type_ctx
+            .extern_signatures
+            .get(name)
+            .or_else(|| type_ctx.extern_signatures.get(&normalized))
+        {
+            let fn_ty = Type::FnPtr(
+                crate::ast::intern_tuple(p_tys),
+                crate::ast::intern_type(*ret_ty),
+            );
+            Some(TypedExpr::Ident(normalized, fn_ty, span.clone()))
+        } else if let Some(const_expr) = lookup_const_ident(name, &normalized, type_ctx, errors, span) {
+            Some(const_expr)
+        } else if let Some(static_expr) = lookup_static_ident(name, type_ctx, errors, span) {
+            Some(static_expr)
         } else {
             errors.push(SemanticError {
                 code: "E0425",
@@ -165,10 +285,23 @@ pub fn type_check_ident<'a>(
                         .find(|(k, _)| k.as_str() == normalized || k.ends_with(&format!("_{normalized}")))
                         .map(|(_, v)| v)
                 })
-                .map(|decl| crate::sanal::StructLayout {
-                    name: decl.name.clone(),
-                    total_size: 0,
-                    field_offsets: std::collections::HashMap::new(),
+                .map(|decl| {
+                    let (repr_align, repr_packed) =
+                        crate::sanal::parse_struct_repr(&decl.attributes, &mut Vec::new());
+                    crate::sanal::StructLayout {
+                        name: decl.name.clone(),
+                        total_size: 0,
+                        field_offsets: std::collections::HashMap::new(),
+                        vis: decl.vis,
+                        module_path: decl.module_path.clone(),
+                        field_vis: decl
+                            .fields
+                            .iter()
+                            .map(|f| (f.name.clone(), f.vis))
+                            .collect(),
+                        repr_align,
+                        repr_packed,
+                    }
                 })
         });
         let found_enum = type_ctx.get_enum(&normalized);
@@ -184,12 +317,48 @@ pub fn type_check_ident<'a>(
                 Type::Enum(mangled_enum),
                 span.clone(),
             ))
-        } else if name == "rc"
-            || name == "arc"
-            || type_ctx.fn_map.borrow().contains_key(name)
-            || type_ctx.fn_map.borrow().contains_key(&normalized)
-        {
+        } else if matches!(
+            name,
+            "rc" | "arc" | "box" | "Rc" | "Arc" | "Box"
+        ) || matches!(
+            normalized.as_str(),
+            "std_rc_Rc" | "std_sync_Arc" | "std_boxed_Box"
+        ) {
             Some(TypedExpr::Ident(name.to_string(), Type::Int, span.clone()))
+        } else if let Some(fn_decl) = {
+            let map = type_ctx.fn_map.borrow();
+            map.get(name)
+                .or_else(|| map.get(&normalized))
+                .or_else(|| {
+                    if type_ctx.current_module.is_empty() {
+                        None
+                    } else {
+                        let local_fn = format!("{}_{normalized}", type_ctx.current_module.join("_"));
+                        map.get(&local_fn)
+                    }
+                })
+                .cloned()
+        } {
+            let p_tys: Vec<Type> = fn_decl.params.iter().map(|p| p.ty).collect();
+            let fn_ty = Type::FnPtr(
+                crate::ast::intern_tuple(&p_tys),
+                crate::ast::intern_type(fn_decl.return_type),
+            );
+            Some(TypedExpr::Ident(fn_decl.name, fn_ty, span.clone()))
+        } else if let Some((p_tys, ret_ty)) = type_ctx
+            .extern_signatures
+            .get(name)
+            .or_else(|| type_ctx.extern_signatures.get(&normalized))
+        {
+            let fn_ty = Type::FnPtr(
+                crate::ast::intern_tuple(p_tys),
+                crate::ast::intern_type(*ret_ty),
+            );
+            Some(TypedExpr::Ident(normalized, fn_ty, span.clone()))
+        } else if let Some(const_expr) = lookup_const_ident(name, &normalized, type_ctx, errors, span) {
+            Some(const_expr)
+        } else if let Some(static_expr) = lookup_static_ident(name, type_ctx, errors, span) {
+            Some(static_expr)
         } else {
             errors.push(SemanticError {
                 code: "E0425",
@@ -214,28 +383,95 @@ fn resolve_ref_borrow_info(
     span: &Span,
     is_assign: bool,
 ) -> (Option<(String, bool)>, bool) {
+    let temp_err = |errors: &mut Vec<SemanticError>, err_span: &Span| {
+        let action = if is_assign { "assignment to" } else { "binding" };
+        errors.push(SemanticError {
+            code: "E0716",
+            message: format!(
+                "Temporary value dropped while borrowed in {action} `{holder_name}`"
+            ),
+            label: "Creates a dangling reference to a temporary".to_string(),
+            secondary_label: None,
+            help: Some("Bind the value to a `let` variable before borrowing it".to_string()),
+            span: err_span.clone(),
+        });
+    };
+
     match typed_val {
         TypedExpr::Ref(inner, ref_is_mut, _, _) => {
+            if crate::sanal::compat::is_static_place(inner) {
+                return (None, true);
+            }
             if let Some(target_var) = extract_root_var(inner) {
-                let target_owned = target_var.to_string();
+                let target_owned = match scopes.lookup(target_var).map(|i| i.ty) {
+                    Some(Type::Ref(_) | Type::MutRef(_) | Type::Slice(_))
+                        if !scopes.lookup(target_var).is_some_and(|i| i.from_caller) =>
+                    {
+                        scopes
+                            .borrow_target(target_var)
+                            .unwrap_or_else(|| target_var.to_string())
+                    }
+                    _ => target_var.to_string(),
+                };
                 let from_caller = scopes.lookup(&target_owned).is_some_and(|i| i.from_caller);
                 (Some((target_owned, *ref_is_mut)), from_caller)
             } else {
-                let action = if is_assign { "assignment to" } else { "binding" };
-                errors.push(SemanticError {
-                    code: "E0716",
-                    message: format!(
-                        "Temporary value dropped while borrowed in {action} `{holder_name}`"
-                    ),
-                    label: "Creates a dangling reference to a temporary".to_string(),
-                    secondary_label: None,
-                    help: Some("Bind the value to a `let` variable before borrowing it".to_string()),
-                    span: span.clone(),
-                });
+                temp_err(errors, span);
                 (None, false)
             }
         }
-        TypedExpr::Ident(src_name, _, _) if matches!(dest_ty, Type::Ref(_) | Type::MutRef(_)) => {
+        TypedExpr::IndexAccess(target, idx, Type::Slice(_) | Type::Str, _)
+            if matches!(idx.as_ref(), TypedExpr::Range(..))
+                || matches!(idx.ty(), Type::Obj("Range")) =>
+        {
+            if crate::sanal::compat::is_static_place(target) {
+                return (None, true);
+            }
+            if let Some(target_var) = extract_root_var(target) {
+                let target_owned = match scopes.lookup(target_var).map(|i| i.ty) {
+                    Some(Type::Ref(_) | Type::MutRef(_) | Type::Slice(_))
+                        if !scopes.lookup(target_var).is_some_and(|i| i.from_caller) =>
+                    {
+                        scopes
+                            .borrow_target(target_var)
+                            .unwrap_or_else(|| target_var.to_string())
+                    }
+                    _ => target_var.to_string(),
+                };
+                let from_caller = scopes.lookup(&target_owned).is_some_and(|i| i.from_caller);
+                (Some((target_owned, false)), from_caller)
+            } else {
+                temp_err(errors, span);
+                (None, false)
+            }
+        }
+        TypedExpr::Call(fn_name, call_args, _, call_span)
+            if crate::sanal::control_flow::lifetimes::is_borrowed_view_call(fn_name) =>
+        {
+            if let Some(root) =
+                crate::sanal::control_flow::lifetimes::borrowed_view_root(fn_name, call_args)
+            {
+                let target_owned = match scopes.lookup(root).map(|i| i.ty) {
+                    Some(Type::Ref(_) | Type::MutRef(_) | Type::Slice(_))
+                        if !scopes.lookup(root).is_some_and(|i| i.from_caller) =>
+                    {
+                        scopes.borrow_target(root).unwrap_or_else(|| root.to_string())
+                    }
+                    _ => root.to_string(),
+                };
+                let from_caller = scopes.lookup(&target_owned).is_some_and(|i| i.from_caller);
+                (Some((target_owned, false)), from_caller)
+            } else {
+                temp_err(errors, call_span);
+                (None, false)
+            }
+        }
+        TypedExpr::Ident(src_name, _, _)
+            if matches!(
+                dest_ty,
+                Type::Ref(_) | Type::MutRef(_) | Type::Str | Type::Slice(_)
+            ) || matches!(dest_ty, Type::Obj(s) if s.contains("VecIter") || s.contains("VecRefIter")) =>
+        {
             let from_caller = scopes.lookup(src_name).is_some_and(|i| i.from_caller);
             let inherited = scopes
                 .borrow_target(src_name)
@@ -243,6 +479,89 @@ fn resolve_ref_borrow_info(
             (inherited, from_caller)
         }
         _ => (None, false),
+    }
+}
+
+/// Checks if assigning a compound expression (`IfElse` / `Match` / `Block`) could let an inner
+/// borrow outlive the assignment target `holder_name`.
+fn check_compound_assign_borrow_depths(
+    scopes: &ScopeStack,
+    errors: &mut Vec<SemanticError>,
+    holder_name: &str,
+    holder_depth: usize,
+    expr: &TypedExpr,
+    span: &Span,
+) {
+    let check_target = |errors: &mut Vec<SemanticError>, target: &str| {
+        let from_caller = scopes.lookup(target).is_some_and(|i| i.from_caller);
+        if !from_caller && scopes.scope_depth(target).is_some_and(|d| d > holder_depth) {
+            errors.push(SemanticError {
+                code: "E0597",
+                message: format!(
+                    "`{target}` does not live long enough for assignment to `{holder_name}`"
+                ),
+                label: "Borrowed value does not live long enough".to_string(),
+                secondary_label: None,
+                help: Some("Bind the value in an outer scope before borrowing it".to_string()),
+                span: span.clone(),
+            });
+        }
+    };
+
+    match expr {
+        TypedExpr::Ref(inner, _, _, _) => {
+            if let Some(root) = extract_root_var(inner) {
+                check_target(errors, root);
+            }
+        }
+        TypedExpr::Call(fn_name, call_args, _, _)
+            if crate::sanal::control_flow::lifetimes::is_borrowed_view_call(fn_name) =>
+        {
+            if let Some(root) =
+                crate::sanal::control_flow::lifetimes::borrowed_view_root(fn_name, call_args)
+            {
+                check_target(errors, root);
+            }
+        }
+        TypedExpr::Ident(src, ty, _)
+            if matches!(ty, Type::Ref(_) | Type::MutRef(_) | Type::Str | Type::Slice(_))
+                || matches!(ty, Type::Obj(s) if s.contains("VecIter") || s.contains("VecRefIter")) =>
+        {
+            if let Some(target) = scopes.borrow_target(src) {
+                check_target(errors, &target);
+            }
+        }
+        TypedExpr::IfElse(_, then_b, else_b, _, _) => {
+            check_compound_assign_borrow_depths(scopes, errors, holder_name, holder_depth, then_b, span);
+            check_compound_assign_borrow_depths(scopes, errors, holder_name, holder_depth, else_b, span);
+        }
+        TypedExpr::Match(_, arms, _, _) => {
+            for arm in arms {
+                if let Some(last) = arm.body.last() {
+                    check_compound_assign_borrow_depths(
+                        scopes,
+                        errors,
+                        holder_name,
+                        holder_depth,
+                        last,
+                        span,
+                    );
+                }
+            }
+        }
+        TypedExpr::Block(stmts, _, _) | TypedExpr::Unsafe(stmts, _, _) => {
+            if let Some(last) = stmts.last() {
+                check_compound_assign_borrow_depths(
+                    scopes,
+                    errors,
+                    holder_name,
+                    holder_depth,
+                    last,
+                    span,
+                );
+            }
+        }
+        _ => {}
     }
 }
 
@@ -267,6 +586,12 @@ pub fn type_check_let<'a>(
             let _ = type_ctx.infer.borrow_mut().unify(*expected_elem, *elem_var);
             typed_val = TypedExpr::ArrayInit(elems, Type::Vec(expected_elem), arr_span);
         }
+    } else if let Some(Type::Slice(expected_elem) | Type::Array(expected_elem, _)) =
+        resolved_explicit
+    {
+        if let TypedExpr::ArrayInit(_, Type::Array(elem_var, _), _) = &typed_val {
+            let _ = type_ctx.infer.borrow_mut().unify(*expected_elem, **elem_var);
+        }
     } else if resolved_explicit.is_none() && is_mutable {
         if let TypedExpr::ArrayInit(elems, Type::Array(elem_ty, 0), arr_span) = typed_val {
             typed_val = TypedExpr::ArrayInit(elems, Type::Vec(elem_ty), arr_span);
@@ -281,7 +606,25 @@ pub fn type_check_let<'a>(
         if let Type::DynTrait(t_name) = resolved_annotated {
             if !matches!(resolved_inferred, Type::DynTrait(_)) {
                 type_ctx.validate_dyn_coercion(&resolved_inferred, t_name, span, errors);
+                type_ctx.check_not_moved_from_projection(&typed_val, errors);
+                mark_expr_moved_if_ident(scopes, errors, &typed_val);
                 typed_val = TypedExpr::CoerceToDyn(Box::new(typed_val), t_name, span.clone());
+            }
+        }
+        if let Type::FnPtr(..) = resolved_annotated {
+            if let Type::Obj(cname) = resolved_inferred {
+                if cname.starts_with("__Closure_") {
+                    errors.push(SemanticError {
+                        code: "E0434",
+                        message: format!(
+                            "Cannot coerce capturing closure `{cname}` to function pointer `{resolved_annotated:?}`"
+                        ),
+                        label: "Closures can only be coerced to `fn` pointers if they capture no variables".to_string(),
+                        secondary_label: None,
+                        help: Some("Use a non-capturing closure or accept a generic closure bound `where F: Fn(...) -> ...`".to_string()),
+                        span: typed_val.span(),
+                    });
+                }
             }
         }
         if unify_res.is_err() && !is_type_compatible(&resolved_annotated, &resolved_inferred) {
@@ -313,6 +656,15 @@ pub fn type_check_let<'a>(
     if let Some((target_owned, ref_is_mut)) = borrow_info {
         scopes.add_borrow(name.to_string(), target_owned, ref_is_mut);
     }
+    let mut closure_borrows = Vec::new();
+    crate::sanal::calls::closures::collect_borrowed_paths_from_typed_expr(
+        &typed_val,
+        scopes,
+        &mut closure_borrows,
+    );
+    for (cap_path, cap_is_mut) in closure_borrows {
+        scopes.add_borrow(name.to_string(), cap_path, cap_is_mut);
+    }
 
     type_ctx.check_not_moved_from_projection(&typed_val, errors);
     mark_expr_moved_if_ident(scopes, errors, &typed_val);
@@ -328,7 +680,7 @@ pub fn type_check_let<'a>(
     ))
 }
 
-fn bind_tuple_pattern(
+pub fn bind_tuple_pattern(
     scopes: &mut ScopeStack,
     errors: &mut Vec<SemanticError>,
     type_ctx: &TypeCtx<'_>,
@@ -437,6 +789,22 @@ pub fn type_check_let_tuple<'a>(
         let unify_res = type_ctx.infer.borrow_mut().unify(annotated, inferred_ty);
         let resolved_inferred = type_ctx.infer.borrow_mut().resolve(inferred_ty);
         let resolved_annotated = type_ctx.infer.borrow_mut().resolve(annotated);
+        if let Type::FnPtr(..) = resolved_annotated {
+            if let Type::Obj(cname) = resolved_inferred {
+                if cname.starts_with("__Closure_") {
+                    errors.push(SemanticError {
+                        code: "E0434",
+                        message: format!(
+                            "Cannot coerce capturing closure `{cname}` to function pointer `{resolved_annotated:?}`"
+                        ),
+                        label: "Closures can only be coerced to `fn` pointers if they capture no variables".to_string(),
+                        secondary_label: None,
+                        help: Some("Use a non-capturing closure or accept a generic closure bound `where F: Fn(...) -> ...`".to_string()),
+                        span: typed_val.span(),
+                    });
+                }
+            }
+        }
         if unify_res.is_err() && !is_type_compatible(&resolved_annotated, &resolved_inferred) {
             errors.push(SemanticError {
                 code: "E0308",
@@ -460,6 +828,206 @@ pub fn type_check_let_tuple<'a>(
     let typed_pat = bind_tuple_pattern(scopes, errors, type_ctx, pat, final_ty);
 
     Some(TypedExpr::LetTuple(
+        typed_pat,
+        final_ty,
+        Box::new(typed_val),
+        span.clone(),
+    ))
+}
+
+pub fn type_check_let_struct<'a>(
+    scopes: &mut ScopeStack,
+    errors: &mut Vec<SemanticError>,
+    type_ctx: &TypeCtx<'a>,
+    pat: &crate::ast::StructPattern,
+    explicit_ty: Option<&Type>,
+    value: &Expr,
+    span: &Span,
+) -> Option<TypedExpr> {
+    let resolved_explicit = explicit_ty.map(|t| type_ctx.resolve_type_annotation(*t));
+    let mut let_ctx = type_ctx.clone();
+    if resolved_explicit.is_some() {
+        let_ctx.current_expected_type = resolved_explicit;
+    }
+    let typed_val = type_check_expr(scopes, errors, &let_ctx, value)?;
+    let inferred_ty = type_ctx.infer.borrow_mut().resolve(typed_val.ty());
+
+    let final_ty = if let Some(annotated) = resolved_explicit {
+        let unify_res = type_ctx.infer.borrow_mut().unify(annotated, inferred_ty);
+        let resolved_inferred = type_ctx.infer.borrow_mut().resolve(inferred_ty);
+        let resolved_annotated = type_ctx.infer.borrow_mut().resolve(annotated);
+        if unify_res.is_err() && !is_type_compatible(&resolved_annotated, &resolved_inferred) {
+            errors.push(SemanticError {
+                code: "E0308",
+                message: format!(
+                    "Cannot destructure value of type `{resolved_inferred:?}` as `{resolved_annotated:?}`"
+                ),
+                label: "Type mismatch in struct `let` binding".to_string(),
+                secondary_label: None,
+                help: None,
+                span: span.clone(),
+            });
+        }
+        resolved_annotated
+    } else {
+        inferred_ty
+    };
+
+    type_ctx.check_not_moved_from_projection(&typed_val, errors);
+    mark_expr_moved_if_ident(scopes, errors, &typed_val);
+
+    let Some((struct_name, layout)) =
+        crate::sanal::objects::construction::lookup_struct_layout_for_type(type_ctx, final_ty)
+    else {
+        errors.push(SemanticError {
+            code: "E0308",
+            message: format!(
+                "Mismatched types in struct destructuring: expected struct `{}`, found `{:?}`",
+                pat.struct_path, final_ty
+            ),
+            label: "Expected struct value".to_string(),
+            secondary_label: None,
+            help: None,
+            span: span.clone(),
+        });
+        return None;
+    };
+
+    let pat_base = pat.struct_path.rsplit("::").next().unwrap_or(&pat.struct_path);
+    let matches_pat_struct = struct_name == pat.struct_path
+        || struct_name == pat_base
+        || struct_name.ends_with(&format!("_{}", pat.struct_path))
+        || struct_name.ends_with(&format!("_{pat_base}"))
+        || struct_name.starts_with(&format!("{}_", pat.struct_path))
+        || struct_name.starts_with(&format!("{pat_base}_"));
+    if !matches_pat_struct {
+        errors.push(SemanticError {
+            code: "E0308",
+            message: format!(
+                "Mismatched types in struct destructuring: expected `{}`, found `{struct_name}`",
+                pat.struct_path
+            ),
+            label: "Wrong struct type in pattern".to_string(),
+            secondary_label: None,
+            help: None,
+            span: pat.span.clone(),
+        });
+    }
+
+    if type_ctx
+        .fn_map
+        .borrow()
+        .contains_key(&format!("{struct_name}_drop"))
+    {
+        errors.push(SemanticError {
+            code: "E0509",
+            message: format!(
+                "Cannot move out of type `{struct_name}`, which implements the `Drop` trait"
+            ),
+            label: "Cannot destructure a type with a custom `Drop` implementation".to_string(),
+            secondary_label: None,
+            help: Some("Access fields by reference or remove `impl Drop`".to_string()),
+            span: pat.span.clone(),
+        });
+    }
+
+    let mut seen_fields = std::collections::HashSet::new();
+    let mut bindings = Vec::new();
+    let mut dropped_fields = Vec::new();
+
+    for f in &pat.fields {
+        if !seen_fields.insert(f.field_name.clone()) {
+            errors.push(SemanticError {
+                code: "E0025",
+                message: format!(
+                    "Field `{}` bound more than once in `{struct_name}` pattern",
+                    f.field_name
+                ),
+                label: "Duplicate field in struct pattern".to_string(),
+                secondary_label: None,
+                help: None,
+                span: f.span.clone(),
+            });
+            continue;
+        }
+        let Some(&(offset, raw_f_ty)) = layout.field_offsets.get(&f.field_name) else {
+            errors.push(SemanticError {
+                code: "E0026",
+                message: format!("Struct `{struct_name}` does not have a field named `{}`", f.field_name),
+                label: "Unknown field in struct pattern".to_string(),
+                secondary_label: None,
+                help: None,
+                span: f.span.clone(),
+            });
+            continue;
+        };
+        if let Some(&f_vis) = layout.field_vis.get(&f.field_name) {
+            if !crate::ast::is_visible(f_vis, &layout.module_path, &type_ctx.current_module) {
+                errors.push(SemanticError {
+                    code: "E0616",
+                    message: format!("Field `{}` of struct `{struct_name}` is private", f.field_name),
+                    label: "Private field".to_string(),
+                    secondary_label: None,
+                    help: Some(format!(
+                        "Mark `{}` with `pub` if it should be accessible outside its module",
+                        f.field_name
+                    )),
+                    span: f.span.clone(),
+                });
+            }
+        }
+
+        let resolved_f_ty = type_ctx.resolve_type_annotation(raw_f_ty);
+        if f.binding_name == "_" {
+            dropped_fields.push((f.field_name.clone(), resolved_f_ty, offset));
+        } else {
+            scopes.declare(f.binding_name.clone(), f.is_mutable, resolved_f_ty);
+            bindings.push(crate::ast::TypedStructPatternField {
+                field_name: f.field_name.clone(),
+                binding_name: f.binding_name.clone(),
+                is_mutable: f.is_mutable,
+                ty: resolved_f_ty,
+                offset,
+                span: f.span.clone(),
+            });
+        }
+    }
+
+    let mut missing_fields: Vec<String> = layout
+        .field_offsets
+        .keys()
+        .filter(|fname| !seen_fields.contains(*fname))
+        .cloned()
+        .collect();
+    missing_fields.sort();
+
+    if !pat.has_rest && !missing_fields.is_empty() {
+        errors.push(SemanticError {
+            code: "E0027",
+            message: format!(
+                "Pattern `{struct_name} {{ ... }}` does not mention field(s): {}",
+                missing_fields.join(", ")
+            ),
+            label: "Missing fields in struct pattern".to_string(),
+            secondary_label: None,
+            help: Some("List the remaining fields or add `..` to ignore the rest".to_string()),
+            span: pat.span.clone(),
+        });
+    } else {
+        for fname in missing_fields {
+            if let Some(&(off, raw_f_ty)) = layout.field_offsets.get(&fname) {
+                dropped_fields.push((fname, type_ctx.resolve_type_annotation(raw_f_ty), off));
+            }
+        }
+    }
+
+    let typed_pat = crate::ast::TypedStructPattern {
+        struct_name,
+        bindings,
+        dropped_fields,
+        span: pat.span.clone(),
+    };
+    Some(TypedExpr::LetStruct(
         typed_pat,
         final_ty,
         Box::new(typed_val),
@@ -557,6 +1125,35 @@ pub fn type_check_assign<'a>(
 
         let (borrow_info, from_caller) =
             resolve_ref_borrow_info(scopes, errors, name, &var_ty, &typed_val, span, true);
+        if let Some(holder_depth) = scopes.scope_depth(name) {
+            if let Some((ref target_owned, _)) = borrow_info {
+                if !from_caller
+                    && scopes
+                        .scope_depth(target_owned)
+                        .is_some_and(|target_depth| target_depth > holder_depth)
+                {
+                    errors.push(SemanticError {
+                        code: "E0597",
+                        message: format!(
+                            "`{target_owned}` does not live long enough for assignment to `{name}`"
+                        ),
+                        label: "Borrowed value does not live long enough".to_string(),
+                        secondary_label: None,
+                        help: Some("Bind the value in an outer scope before borrowing it".to_string()),
+                        span: span.clone(),
+                    });
+                }
+            } else {
+                check_compound_assign_borrow_depths(
+                    scopes,
+                    errors,
+                    name,
+                    holder_depth,
+                    &typed_val,
+                    span,
+                );
+            }
+        }
         scopes.remove_borrow(name);
         if let Some((target_owned, ref_is_mut)) = borrow_info {
             scopes.add_borrow(name.to_string(), target_owned, ref_is_mut);
@@ -564,6 +1161,60 @@ pub fn type_check_assign<'a>(
         if let Some(info) = scopes.lookup_mut(name) {
             info.from_caller = from_caller;
         }
+    } else if let Some((resolved_name, st_ty, is_mut, vis, decl_mod)) = type_ctx.resolve_static(name) {
+        let clean = name.rsplit("::").next().unwrap_or(name);
+        if !crate::ast::is_visible(vis, &decl_mod, &type_ctx.current_module) {
+            errors.push(SemanticError {
+                code: "E0603",
+                message: format!("Static item `{clean}` is private"),
+                label: "Private static item".to_string(),
+                secondary_label: None,
+                help: Some(format!("Mark `{clean}` with `pub static` in its defining module")),
+                span: span.clone(),
+            });
+        }
+        if !is_mut {
+            errors.push(SemanticError {
+                code: "E0594",
+                message: format!("Cannot assign to immutable static item `{clean}`"),
+                label: format!("`{clean}` is an immutable static item"),
+                secondary_label: None,
+                help: Some(format!("Declare `static mut {clean}` and assign inside an `unsafe:` block")),
+                span: span.clone(),
+            });
+        } else if !type_ctx.is_unsafe {
+            errors.push(SemanticError {
+                code: "E0133",
+                message: format!(
+                    "Assignment to mutable static `{clean}` is unsafe and requires an `unsafe:` block"
+                ),
+                label: "Mutation of mutable static requires `unsafe:`".to_string(),
+                secondary_label: None,
+                help: Some("Wrap this assignment inside an `unsafe:` block".to_string()),
+                span: span.clone(),
+            });
+        }
+        let unify_res = type_ctx.infer.borrow_mut().unify(st_ty, typed_val.ty());
+        let resolved_var = type_ctx.infer.borrow_mut().resolve(st_ty);
+        let resolved_val = type_ctx.infer.borrow_mut().resolve(typed_val.ty());
+        if unify_res.is_err() && !is_type_compatible(&resolved_var, &resolved_val) {
+            errors.push(SemanticError {
+                code: "E0308",
+                message: format!(
+                    "Cannot assign type `{:?}` to static item `{clean}` of type `{:?}`",
+                    resolved_val, resolved_var
+                ),
+                label: "Type mismatch".to_string(),
+                secondary_label: None,
+                help: None,
+                span: span.clone(),
+            });
+        }
+        return Some(TypedExpr::StaticAssign(
+            resolved_name,
+            Box::new(typed_val),
+            span.clone(),
+        ));
     } else {
         errors.push(SemanticError {
             code: "E0425",

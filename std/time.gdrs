@@ -5,25 +5,35 @@ use std::core::{Option}
 
 extern "C":
 	fn clock_gettime(clk_id: i32, tp: *void) -> i32
+	fn intrinsic_sleep_us(us: i64)
 
-obj Instant:
-	sec: i64
-	nsec: i64
+pub fn sleep_us(us: i64):
+	unsafe:
+		intrinsic_sleep_us(us)
+
+pub fn sleep_ms(ms: i64):
+	if ms > 0:
+		unsafe:
+			intrinsic_sleep_us(ms * 1000)
+
+pub obj Instant:
+	pub sec: i64
+	pub nsec: i64
 
 impl Instant:
-	fn now() -> Instant:
+	pub fn now() -> Instant:
 		unsafe:
 			let mut ts = Instant{sec: 0, nsec: 0}
-			clock_gettime(0, (&mut ts) as *void)
+			clock_gettime(8, (&mut ts) as *void)
 			return ts
 
-	fn ms(self) -> i64:
+	pub fn ms(self) -> i64:
 		let end = Instant::now()
 		let sec_diff = end.sec - self.sec
 		let nsec_diff = end.nsec - self.nsec
-		return (sec_diff * 1000) + (nsec_diff / 1000000)
+		return (sec_diff * 1_000_000_000 + nsec_diff) / 1_000_000
 
-	fn us(self) -> i64:
+	pub fn us(self) -> i64:
 		let end = Instant::now()
 		let sec_diff = end.sec - self.sec
 		let nsec_diff = end.nsec - self.nsec

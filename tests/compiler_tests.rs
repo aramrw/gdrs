@@ -252,7 +252,7 @@ fn soundness_negative_call_and_borrow_checks() {
     );
     assert_err_code(
         "closure_capture",
-        "use std::vec::Vec\nfn main():\n\tlet y = 1\n\tlet v = Vec::from_slice([1])\n\tv.map(|x|: x + y)\n",
+        "fn apply(f: fn(i64) -> i64, x: i64) -> i64:\n\treturn f(x)\nfn main():\n\tlet y = 1\n\tapply(|x|: x + y, 5)\n",
         "E0434",
     );
     assert_err_code(
@@ -1770,8 +1770,9 @@ fn main():
     assert_eq!(eq_fail.status.code(), Some(101));
     let eq_stderr = String::from_utf8_lossy(&eq_fail.stderr);
     assert!(
-        eq_stderr.contains("assertion `left == right` failed at")
+        eq_stderr.contains("thread 'main' panicked at")
             && eq_stderr.contains(":4:")
+            && eq_stderr.contains("assertion `left == right` failed")
             && eq_stderr.contains("left: 10")
             && eq_stderr.contains("right: 20"),
         "Unexpected assert_eq! stderr:\n{eq_stderr}"
@@ -1785,8 +1786,9 @@ fn main():
     assert_eq!(ne_fail.status.code(), Some(101));
     let ne_stderr = String::from_utf8_lossy(&ne_fail.stderr);
     assert!(
-        ne_stderr.contains("assertion `left != right` failed at")
+        ne_stderr.contains("thread 'main' panicked at")
             && ne_stderr.contains(":3:")
+            && ne_stderr.contains("assertion `left != right` failed")
             && ne_stderr.contains("left: 42")
             && ne_stderr.contains("right: 42"),
         "Unexpected assert_ne! stderr:\n{ne_stderr}"
@@ -1800,7 +1802,9 @@ fn main():
     assert_eq!(assert_fail.status.code(), Some(101));
     let assert_stderr = String::from_utf8_lossy(&assert_fail.stderr);
     assert!(
-        assert_stderr.contains("assertion failed: x > 5 at") && assert_stderr.contains(":3:"),
+        assert_stderr.contains("thread 'main' panicked at")
+            && assert_stderr.contains(":3:")
+            && assert_stderr.contains("assertion failed: x > 5"),
         "Unexpected assert! stderr:\n{assert_stderr}"
     );
 
@@ -1813,7 +1817,7 @@ fn main():
     );
     assert_err_code(
         "round15_fmt_debug_unsupported",
-        "fn main():\n\tlog!(\"hello {:?}\", 42)\n",
+        "obj NoDebug:\n\tx: i64\nfn main():\n\tlet nd = NoDebug{ x: 1 }\n\tlog!(\"hello {:?}\", nd)\n",
         "E0277",
     );
     assert_err_code(
@@ -1926,3 +1930,1497 @@ fn main():
         &["err=boom", "ok=42", "pair=10+20", "some=7"],
     );
 }
+
+#[test]
+fn round17_panic_locations_and_backtraces() {
+    // 1. Explicit panic! prints file:line:col and GDRS_BACKTRACE note
+    let panic_out = run_gdrs_source(
+        "round17_panic_loc",
+        "fn main():\n\tlet x = 1\n\tpanic!(\"kaboom {}\", x)\n",
+    );
+    assert_eq!(panic_out.status.code(), Some(101));
+    let panic_stderr = String::from_utf8_lossy(&panic_out.stderr);
+    assert!(
+        panic_stderr.contains("thread 'main' panicked at")
+            && panic_stderr.contains(":3:")
+            && panic_stderr.contains("kaboom 1")
+            && panic_stderr.contains("GDRS_BACKTRACE=1"),
+        "Unexpected panic! stderr:\n{panic_stderr}"
+    );
+
+    // 2. Out-of-bounds index panic prints file:line:col and index/len
+    let oob_out = run_gdrs_source(
+        "round17_bounds_loc",
+        "use std::vec::Vec\nfn main():\n\tlet v = vec![10, 20]\n\tlet x = v[5]\n\tlog!(\"{}\", x)\n",
+    );
+    assert_eq!(oob_out.status.code(), Some(101));
+    let oob_stderr = String::from_utf8_lossy(&oob_out.stderr);
+    assert!(
+        oob_stderr.contains("thread 'main' panicked at")
+            && oob_stderr.contains(":4:")
+            && oob_stderr.contains("index out of bounds: the len is 2 but the index is 5"),
+        "Unexpected bounds panic stderr:\n{oob_stderr}"
+    );
+
+    // 3. GDRS_BACKTRACE=1 prints stack backtrace with exported function symbols
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("gdrs_test_{}_{id}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let file_path = dir.join("round17_backtrace.gdrs");
+    fs::write(
+        &file_path,
+        "fn inner_boom():\n\tpanic!(\"trace me\")\nfn main():\n\tinner_boom()\n",
+    )
+    .unwrap();
+    let bt_out = Command::new(gdrs_bin())
+        .current_dir(repo_root())
+        .env("GDRS_BACKTRACE", "1")
+        .arg(&file_path)
+        .output()
+        .expect("failed to execute gdrs with GDRS_BACKTRACE=1");
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(bt_out.status.code(), Some(101));
+    let bt_stderr = String::from_utf8_lossy(&bt_out.stderr);
+    assert!(
+        bt_stderr.contains("stack backtrace:")
+            && bt_stderr.contains("inner_boom")
+            && bt_stderr.contains("gdrs_main"),
+        "Unexpected backtrace stderr:\n{bt_stderr}"
+    );
+
+    // 4. #[track_caller] on Result::unwrap blames the caller's line, not std/core.gdrs
+    let unwrap_out = run_gdrs_source(
+        "round17_track_caller_unwrap",
+        "use std::core::Result\nfn make_err() -> Result<i64, str>:\n\treturn Err(\"bad\")\nfn main():\n\tlet r = make_err()\n\tlet x = r.unwrap()\n\tlog!(\"{}\", x)\n",
+    );
+    assert_eq!(unwrap_out.status.code(), Some(101));
+    let unwrap_stderr = String::from_utf8_lossy(&unwrap_out.stderr);
+    assert!(
+        unwrap_stderr.contains("round17_track_caller_unwrap.gdrs:6:")
+            && unwrap_stderr.contains("called `Result::unwrap()` on an `Err` value"),
+        "Expected unwrap() panic to blame caller line 6, got:\n{unwrap_stderr}"
+    );
+
+    // 5. Nested #[track_caller] forwarding blames the outermost non-tracked caller
+    let nested_tc_out = run_gdrs_source(
+        "round17_track_caller_nested",
+        "use std::core::Option\n#[track_caller]\nfn inner_unwrap(o: Option<i64>) -> i64:\n\treturn o.unwrap()\n#[track_caller]\nfn outer_helper(o: Option<i64>) -> i64:\n\treturn inner_unwrap(o)\nfn main():\n\tlet opt: Option<i64> = Option::None\n\tlet x = outer_helper(opt)\n\tlog!(\"{}\", x)\n",
+    );
+    assert_eq!(nested_tc_out.status.code(), Some(101));
+    let nested_stderr = String::from_utf8_lossy(&nested_tc_out.stderr);
+    assert!(
+        nested_stderr.contains("round17_track_caller_nested.gdrs:10:")
+            && nested_stderr.contains("called `Option::unwrap()` on a `None` value"),
+        "Expected nested #[track_caller] to blame main line 10, got:\n{nested_stderr}"
+    );
+}
+
+#[test]
+fn round18_braced_declarations() {
+    // 1. Single-line and multi-line braced functions, structs, enums, and impls
+    assert_ok_output(
+        "round18_braced_items",
+        r#"
+obj Point {
+	x: i64,
+	y: i64,
+}
+
+enum Color {
+	Red,
+	Green,
+	Blue,
+}
+
+impl Point {
+	fn new(x: i64, y: i64) -> Point {
+		return Point{ x: x, y: y }
+	}
+
+	fn sum(&self) -> i64 {
+		return self.x + self.y
+	}
+}
+
+fn add_coords(p: &Point) -> i64 {
+	return p.sum()
+}
+
+fn main() {
+	let pt = Point::new(10, 25)
+	log!("pt: {} {}", pt.x, pt.y)
+	log!("sum: {}", add_coords(&pt))
+
+	let c = Color::Green
+	match c:
+		Color::Red => log!("red")
+		Color::Green => log!("green")
+		Color::Blue => log!("blue")
+}
+"#,
+        &["pt: 10 25", "sum: 35", "green"],
+    );
+
+    // 2. Inline single-line definitions
+    assert_ok_output(
+        "round18_single_line_braced",
+        r#"
+obj BoxedVal { val: i64 }
+
+enum Action { Start, Stop }
+
+impl BoxedVal {
+	fn get_val(&self) -> i64 { return self.val }
+}
+
+fn compute(x: i64) -> i64 { return x * 2 }
+
+fn main():
+	let b = BoxedVal{ val: 21 }
+	log!("boxed: {}", b.get_val())
+	log!("computed: {}", compute(b.get_val()))
+"#,
+        &["boxed: 21", "computed: 42"],
+    );
+
+    // 3. Negative check: control-flow statements like `if` or `while` MUST NOT accept `{}`
+    assert_err_code(
+        "round18_disallow_braced_if",
+        r#"
+fn main():
+	if true {
+		log!("should fail")
+	}
+"#,
+        "Parse error",
+    );
+}
+
+#[test]
+fn round19_unsigned_numbers_and_rand() {
+    // 1. Numeric underscores, scientific notation, and unsigned arithmetic/shifts/modulo
+    assert_ok_output(
+        "round19_unsigned_and_literals",
+        r#"
+fn main() {
+	let million = 1_000_000
+	let hex_val = 0xdead_beef
+	let sci_float = 2.5e3
+	let small_sci = 1.0e-3
+	log!("million: {}", million)
+	log!("hex: {}", hex_val)
+	log!("sci: {}", sci_float)
+	log!("small: {}", small_sci)
+
+	// Unsigned logical right shift vs signed arithmetic shift
+	let u_max: u64 = 0x8000_0000_0000_0000
+	let u_shifted = u_max >> 1
+	log!("u_shifted: {}", u_shifted)
+
+	// Unsigned comparison: 0xFF... is larger than 10
+	let u_all_ones: u64 = 0xffff_ffff_ffff_ffff
+	if u_all_ones > 10:
+		log!("unsigned gt ok")
+
+	// Unsigned modulo: 18446744073709551615 % 10 = 5
+	let u_mod = u_all_ones % 10
+	log!("u_mod: {}", u_mod)
+
+	// u32 and u8
+	let byte_val: u8 = 250
+	let b_add = byte_val + 5
+	log!("byte: {}", b_add)
+}
+"#,
+        &[
+            "million: 1000000",
+            "hex: 3735928559",
+            "sci: 2500",
+            "small: 0.001",
+            "u_shifted: 4611686018427387904",
+            "unsigned gt ok",
+            "u_mod: 5",
+            "byte: 255",
+        ],
+    );
+
+    // 2. Full std::rand::Rng test with SplitMix64 deterministic seed and time-based seed
+    assert_ok_output(
+        "round19_std_rand_test",
+        r#"
+use std::rand::Rng
+
+fn main() {
+	let mut rng = Rng::from_seed(42)
+	let r1 = rng.next_u64()
+	let r2 = rng.next_u64()
+	log!("seed42 r1: {}", r1)
+	log!("seed42 r2: {}", r2)
+
+	let f = rng.next_f64()
+	if f >= 0.0 && f < 1.0:
+		log!("f64 in range: ok")
+
+	let ri = rng.range_i64(10, 20)
+	if ri >= 10 && ri <= 20:
+		log!("range_i64: ok")
+
+	let rf = rng.range_f64(10.0, 50.0)
+	if rf >= 10.0 && rf <= 50.0:
+		log!("range_f64: ok")
+
+	let mut live_rng = Rng::new()
+	let lr = live_rng.next_u64()
+	let lf = live_rng.next_f64()
+	if lf >= 0.0 && lf < 1.0:
+		log!("live rng: ok")
+}
+"#,
+        &[
+            "seed42 r1: 13679457532755275413",
+            "seed42 r2: 2949826092126892291",
+            "f64 in range: ok",
+            "range_i64: ok",
+            "range_f64: ok",
+            "live rng: ok",
+        ],
+    );
+}
+
+#[test]
+fn round20_partial_eq_and_eq() {
+    assert_ok_output(
+        "round20_partial_eq_pos",
+        r#"
+use std::core::{PartialEq, Eq}
+use std::string::String
+
+#[derive(PartialEq, Eq)]
+obj Point:
+	x: i64
+	y: i64
+
+#[derive(PartialEq, Eq)]
+enum Color:
+	Red
+	Rgb(i64, i64, i64)
+
+obj Tag:
+	name: String
+
+impl PartialEq for Tag:
+	fn eq(&self, other: &Tag) -> bool:
+		return self.name == other.name
+
+fn same_eq(a: $T, b: $T) -> bool where $T: Eq:
+	return a == b
+
+fn same_peq(a: $T, b: $T) -> bool where $T: PartialEq:
+	return a == b
+
+fn main():
+	let p1 = Point{ x: 1, y: 2 }
+	let p2 = Point{ x: 1, y: 2 }
+	let p3 = Point{ x: 3, y: 4 }
+	log!("p1==p2: {}", p1 == p2)
+	log!("p1!=p3: {}", p1 != p3)
+	// Verify p1 and p2 were borrowed, not moved
+	log!("p1.x: {}", p1.x)
+	log!("p2.y: {}", p2.y)
+
+	let t1 = Tag{ name: String::from("alpha") }
+	let t2 = Tag{ name: String::from("alpha") }
+	let t3 = Tag{ name: String::from("beta") }
+	log!("t1==t2: {}", t1 == t2)
+	log!("t1!=t3: {}", t1 != t3)
+	log!("t1: {}", t1.name.as_str())
+
+	let c1 = Color::Rgb(10, 20, 30)
+	let c2 = Color::Rgb(10, 20, 30)
+	log!("c1==c2: {}", c1 == c2)
+
+	log!("same_eq int: {}", same_eq(5, 5))
+	log!("same_peq float: {}", same_peq(1.5, 1.5))
+"#,
+        &[
+            "p1==p2: true",
+            "p1!=p3: true",
+            "p1.x: 1",
+            "p2.y: 2",
+            "t1==t2: true",
+            "t1!=t3: true",
+            "t1: alpha",
+            "c1==c2: true",
+            "same_eq int: true",
+            "same_peq float: true",
+        ],
+    );
+
+    assert_err_code(
+        "round20_missing_partial_eq",
+        r#"
+obj NoEq:
+	x: i64
+
+fn main():
+	let a = NoEq{ x: 1 }
+	let b = NoEq{ x: 1 }
+	log!("{}", a == b)
+"#,
+        "E0369",
+    );
+
+    assert_err_code(
+        "round20_float_not_eq",
+        r#"
+use std::core::Eq
+
+fn need_eq(a: $T, b: $T) -> bool where $T: Eq:
+	return a == b
+
+fn main():
+	log!("{}", need_eq(1.0, 1.0))
+"#,
+        "E0277",
+    );
+}
+
+#[test]
+fn round21_visibility_and_pub() {
+    // 1. Private struct field access on std::vec::Vec -> E0616
+    assert_err_code(
+        "round21_private_vec_field",
+        r#"
+use std::vec::Vec
+
+fn main():
+	let mut v: Vec<i64> = Vec::new()
+	v.push(1)
+	log!("{}", v.cap)
+"#,
+        "E0616",
+    );
+
+    // 2. Direct struct literal construction with private fields -> E0603
+    assert_err_code(
+        "round21_private_struct_literal",
+        r#"
+use std::vec::Vec
+
+fn main():
+	let v: Vec<i64> = Vec{ ptr: 0 as *u8, len: 0, cap: 0 }
+"#,
+        "E0603",
+    );
+
+    // 3. pub(crate) in std is not callable from user crate -> E0603
+    assert_err_code(
+        "round21_pub_crate_std_blocked",
+        r#"
+use std::string::String
+
+fn main():
+	let s = String::from_raw_parts(0 as *i64, 0, 0)
+"#,
+        "E0603",
+    );
+
+    // 4. Multi-file module visibility: pub works, private method -> E0624, private fn -> E0603
+    let tmp_dir = std::env::temp_dir().join(format!("gdrs_vis_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let mod_file = tmp_dir.join("encap.gdrs");
+    std::fs::write(
+        &mod_file,
+        r#"
+pub obj Counter:
+	pub label: str
+	count: i64
+
+impl Counter:
+	pub fn new(label: str) -> Counter:
+		return Counter{ label: label, count: 0 }
+
+	pub fn inc(&mut self):
+		self.bump()
+
+	fn bump(&mut self):
+		self.count = self.count + 1
+
+	pub fn value(&self) -> i64:
+		return self.count
+
+fn secret_helper() -> i64:
+	return 42
+
+pub fn public_helper() -> i64:
+	return 42
+"#,
+    )
+    .unwrap();
+
+    let ok_main = tmp_dir.join("main_ok.gdrs");
+    std::fs::write(
+        &ok_main,
+        r#"
+use encap::{Counter, public_helper}
+
+fn main():
+	let mut c = Counter::new("hits")
+	c.inc()
+	c.inc()
+	log!("{} {} {}", c.label, c.value(), public_helper())
+"#,
+    )
+    .unwrap();
+
+    let ok_out = std::process::Command::new(env!("CARGO_BIN_EXE_gdrs"))
+        .arg("run")
+        .arg(&ok_main)
+        .output()
+        .expect("Failed to run gdrs");
+    assert!(
+        ok_out.status.success(),
+        "Expected multi-module visibility test to succeed, got:\n{}\n{}",
+        String::from_utf8_lossy(&ok_out.stdout),
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&ok_out.stdout);
+    assert!(stdout.contains("hits 2 42"), "Unexpected stdout: {stdout}");
+
+    let err_method = tmp_dir.join("main_err_method.gdrs");
+    std::fs::write(
+        &err_method,
+        r#"
+use encap::Counter
+
+fn main():
+	let mut c = Counter::new("hits")
+	c.bump()
+"#,
+    )
+    .unwrap();
+    let method_out = std::process::Command::new(env!("CARGO_BIN_EXE_gdrs"))
+        .arg("run")
+        .arg(&err_method)
+        .output()
+        .expect("Failed to run gdrs");
+    assert!(!method_out.status.success());
+    let method_combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&method_out.stdout),
+        String::from_utf8_lossy(&method_out.stderr)
+    );
+    assert!(
+        method_combined.contains("E0624"),
+        "Expected E0624, got:\n{method_combined}"
+    );
+
+    let err_import = tmp_dir.join("main_err_import.gdrs");
+    std::fs::write(
+        &err_import,
+        r#"
+use encap::secret_helper
+
+fn main():
+	log!("{}", secret_helper())
+"#,
+    )
+    .unwrap();
+    let import_out = std::process::Command::new(env!("CARGO_BIN_EXE_gdrs"))
+        .arg("run")
+        .arg(&err_import)
+        .output()
+        .expect("Failed to run gdrs");
+    assert!(!import_out.status.success());
+    let import_combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&import_out.stdout),
+        String::from_utf8_lossy(&import_out.stderr)
+    );
+    assert!(
+        import_combined.contains("E0603"),
+        "Expected E0603, got:\n{import_combined}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn round22_debug_trait_spec() {
+    // 1. Primitive and String Debug escaping, quoting, and positional specifiers
+    assert_ok_output(
+        "debug_primitives_and_positional",
+        r#"
+fn main():
+	log!("{:?}", "hello\nworld")
+	log!("{0:?} and {0}", "test")
+	log!("pos: {1:?} {0}", 10, "val")
+	log!("unit: {:?}", ())
+	log!("tuple: {:?}", (42, "inner"))
+	log!("bool: {:?}", true)
+"#,
+        &[
+            "\"hello\\nworld\"",
+            "\"test\" and test",
+            "pos: \"val\" 10",
+            "unit: ()",
+            "tuple: (42, \"inner\")",
+            "bool: true",
+        ],
+    );
+
+    // 2. Struct and Enum Debug derives with single-line {:?} and pretty-printed {:#?}
+    assert_ok_output(
+        "debug_struct_and_enum",
+        r#"
+#[derive(Debug)]
+obj Point:
+	x: i64
+	y: i64
+
+#[derive(Debug)]
+enum Status:
+	Idle
+	Active(str, i64)
+
+fn main():
+	let p = Point{ x: 10, y: 20 }
+	log!("{:?}", p)
+	log!("{:#?}", p)
+
+	let s1 = Status::Idle
+	let s2 = Status::Active("run", 1)
+	log!("{:?}", s1)
+	log!("{:?}", s2)
+"#,
+        &[
+            "Point { x: 10, y: 20 }",
+            "Point {\n    x: 10,\n    y: 20,\n}",
+            "Idle",
+            "Active(\"run\", 1)",
+        ],
+    );
+
+    // 3. Option, Result, and collections (Vec)
+    assert_ok_output(
+        "debug_option_result_collections",
+        r#"
+fn main():
+	let opt_some = Option::Some("found")
+	let opt_none: Option<i64> = Option::None
+	log!("{:?}", opt_some)
+	log!("{:?}", opt_none)
+
+	let res_ok: Result<i64, str> = Result::Ok(100)
+	let res_err: Result<i64, str> = Result::Err("bad")
+	log!("{:?}", res_ok)
+	log!("{:?}", res_err)
+
+	let v = vec![1, 2, 3]
+	log!("{:?}", v)
+"#,
+        &[
+            "Some(\"found\")",
+            "None",
+            "Ok(100)",
+            "Err(\"bad\")",
+            "[1, 2, 3]",
+        ],
+    );
+
+    // 4. dbg!(expr) macro prints to stderr and returns value
+    let dbg_run = run_gdrs_source(
+        "debug_macro_dbg",
+        r#"
+#[derive(Debug)]
+obj Counter:
+	val: i64
+
+fn main():
+	let a = dbg!(5 * 2)
+	assert_eq!(a, 10)
+	let c = dbg!(Counter{ val: 42 })
+	assert_eq!(c.val, 42)
+"#,
+    );
+    assert!(dbg_run.status.success(), "dbg! failed: {:?}", dbg_run);
+    let dbg_stderr = String::from_utf8_lossy(&dbg_run.stderr);
+    assert!(
+        dbg_stderr.contains("5 * 2 = 10") && dbg_stderr.contains("Counter"),
+        "Unexpected dbg! stderr:\n{dbg_stderr}"
+    );
+
+    // 5. assert_eq! failure formatting with Debug quotes
+    let assert_eq_run = run_gdrs_source(
+        "debug_assert_eq_quoted",
+        r#"
+fn main():
+	assert_eq!("foo", "bar")
+"#,
+    );
+    assert_eq!(assert_eq_run.status.code(), Some(101));
+    let assert_eq_stderr = String::from_utf8_lossy(&assert_eq_run.stderr);
+    assert!(
+        assert_eq_stderr.contains("left: \"foo\"") && assert_eq_stderr.contains("right: \"bar\""),
+        "Expected quoted strings in assert_eq! failure, got:\n{assert_eq_stderr}"
+    );
+
+    // 6. Result::unwrap() and Result::expect() panic with Debug formatted error
+    let unwrap_run = run_gdrs_source(
+        "debug_result_unwrap_panic",
+        r#"
+fn main():
+	let r: Result<i64, str> = Result::Err("file not found")
+	r.unwrap()
+"#,
+    );
+    assert_eq!(unwrap_run.status.code(), Some(101));
+    let unwrap_stderr = String::from_utf8_lossy(&unwrap_run.stderr);
+    assert!(
+        unwrap_stderr.contains("called `Result::unwrap()` on an `Err` value: \"file not found\""),
+        "Expected Debug-formatted Err in unwrap panic, got:\n{unwrap_stderr}"
+    );
+
+    let expect_run = run_gdrs_source(
+        "debug_result_expect_panic",
+        r#"
+fn main():
+	let r: Result<i64, i64> = Result::Err(404)
+	r.expect("network request failed")
+"#,
+    );
+    assert_eq!(expect_run.status.code(), Some(101));
+    let expect_stderr = String::from_utf8_lossy(&expect_run.stderr);
+    assert!(
+        expect_stderr.contains("network request failed: 404"),
+        "Expected expect message with Debug error, got:\n{expect_stderr}"
+    );
+
+    // 7. Negative checks: {:?} and dbg! on types without Debug fail with E0277
+    assert_err_code(
+        "debug_missing_derive_format",
+        r#"
+obj Opaque:
+	x: i64
+
+fn main():
+	let o = Opaque{ x: 1 }
+	log!("{:?}", o)
+"#,
+        "E0277",
+    );
+
+    assert_err_code(
+        "debug_missing_derive_dbg",
+        r#"
+obj Opaque:
+	x: i64
+
+fn main():
+	let o = Opaque{ x: 1 }
+	dbg!(o)
+"#,
+        "E0277",
+    );
+
+    assert_err_code(
+        "debug_missing_derive_assert_eq",
+        r#"
+obj Opaque:
+	x: i64
+
+fn main():
+	let a = Opaque{ x: 1 }
+	let b = Opaque{ x: 2 }
+	assert_eq!(a, b)
+"#,
+        "E0277",
+    );
+}
+
+#[test]
+fn round23_range_slicing_and_slices() {
+    // 1. Vec slicing, array slicing, sub-slicing, open-ended ranges, mutable slices, and string slicing
+    assert_ok_output(
+        "slice_ranges_comprehensive",
+        r#"
+fn sum_slice(s: &[i64]) -> i64 {
+	let mut total = 0
+	for x in s:
+		total += x
+	return total
+}
+
+fn scale_slice(s: &mut [i64], factor: i64) {
+	for i in 0..s.len():
+		s[i] = s[i] * factor
+}
+
+fn main() {
+	let mut v = vec![10, 20, 30, 40, 50]
+	{
+		let mid = &v[1..4]
+		log!("{:?} len={} empty={}", mid, mid.len(), mid.is_empty())
+		log!("{}", sum_slice(mid))
+
+		let head = &v[..2]
+		let tail = &v[3..]
+		let all = &v[..]
+		log!("{:?} {:?} {:?}", head, tail, all)
+
+		let sub = &mid[1..3]
+		log!("{:?}", sub)
+	}
+
+	// Mutable slice mutation
+	{
+		let ms = &mut v[1..4]
+		ms[0] = 200
+		scale_slice(ms, 2)
+	}
+	log!("{:?}", v)
+
+	// Fixed-size array [T; N] slicing and coercion to &[T]
+	let arr: [i64; 4] = [1, 2, 3, 4]
+	log!("{}", sum_slice(&arr))
+	log!("{:?}", &arr[1..3])
+
+	// String and str range slicing
+	let lit = "hello world"
+	log!("{} | {} | {}", &lit[0..5], &lit[6..], &lit[..5])
+	let owned = String::from("rustacean")
+	log!("{} | {}", &owned[0..4], &owned[4..])
+}
+"#,
+        &[
+            "[20, 30, 40] len=3 empty=false",
+            "90",
+            "[10, 20] [40, 50] [10, 20, 30, 40, 50]",
+            "[30, 40]",
+            "[10, 400, 60, 80, 50]",
+            "10",
+            "[2, 3]",
+            "hello | world | hello",
+            "rust | acean",
+        ],
+    );
+
+    // 2. Out-of-bounds range slice panics cleanly
+    let oob_run = run_gdrs_source(
+        "slice_oob_panic",
+        r#"
+fn main() {
+	let v = vec![1, 2, 3]
+	let _s = &v[1..5]
+}
+"#,
+    );
+    assert_eq!(oob_run.status.code(), Some(101));
+    let oob_stderr = String::from_utf8_lossy(&oob_run.stderr);
+    assert!(
+        oob_stderr.contains("out of range for slice of length 3"),
+        "Unexpected slice OOB panic stderr:\n{oob_stderr}"
+    );
+
+    // 3. Borrow checker prevents mutating Vec while a slice borrow is active
+    assert_err_code(
+        "slice_borrow_conflict_vec_push",
+        r#"
+fn main() {
+	let mut v = vec![1, 2, 3, 4]
+	let s = &v[0..2]
+	v.push(5)
+	log!("{:?}", s)
+}
+"#,
+        "E0502",
+    );
+}
+
+#[test]
+fn round24_fn_pointers_and_matrix_map() {
+    assert_ok_output(
+        "fn_ptrs_and_matrix_map",
+        r#"
+use std::math::matrix::Matrix
+
+fn triple(x: i64) -> i64 {
+	return x * 3
+}
+
+fn add_pair(a: i64, b: i64) -> i64 {
+	return a + b
+}
+
+fn apply_unary(f: fn(i64) -> i64, val: i64) -> i64 {
+	return f(val)
+}
+
+fn choose_op(mult: bool) -> fn(i64, i64) -> i64 {
+	if mult:
+		return |a: i64, b: i64| a * b
+	return add_pair
+}
+
+obj Pipeline:
+	step: fn(i64) -> i64
+
+fn square_f64(x: f64) -> f64 {
+	return x * x
+}
+
+fn main() {
+	// Named function and closure coercion to fn(i64) -> i64
+	log!("{}", apply_unary(triple, 7))
+	log!("{}", apply_unary(|x| x + 100, 7))
+
+	// Returning fn pointer and indirect call
+	let op1 = choose_op(true)
+	let op2 = choose_op(false)
+	log!("{} {}", op1(6, 7), op2(6, 7))
+
+	// Struct field holding fn pointer + both (p.step)(x) and p.step(x)
+	let p = Pipeline{ step: |n: i64| n * 2 + 1 }
+	log!("{} {}", (p.step)(10), p.step(20))
+
+	// Direct invocation of closure literal
+	let direct = (|a: i64, b: i64| a - b)(50, 8)
+	log!("{}", direct)
+
+	// Matrix::map with both named fn and inline closure
+	let mut m = Matrix::zeros(2, 2)
+	m.set(0, 0, 1.0)
+	m.set(0, 1, 2.0)
+	m.set(1, 0, 3.0)
+	m.set(1, 1, 4.0)
+
+	let sq = m.map(square_f64)
+	let shifted = sq.map(|x| x + 0.5)
+	log!("{} {} {} {}", shifted.get(0, 0), shifted.get(0, 1), shifted.get(1, 0), shifted.get(1, 1))
+}
+"#,
+        &[
+            "21",
+            "107",
+            "42 13",
+            "21 41",
+            "42",
+            "1.5 4.5 9.5 16.5",
+        ],
+    );
+
+    // Capturing outer environment in a thin closure is rejected with E0434
+    assert_err_code(
+        "fn_ptr_closure_capture_rejected",
+        r#"
+fn apply(f: fn(i64) -> i64, x: i64) -> i64 {
+	return f(x)
+}
+
+fn main() {
+	let factor = 10
+	let _res = apply(|x| x * factor, 5)
+}
+"#,
+        "E0434",
+    );
+}
+
+#[test]
+fn round25_box_rc_arc_rust_parity() {
+    assert_ok_output(
+        "box_rc_arc_comprehensive",
+        r#"
+use std::boxed::Box
+use std::rc::Rc
+use std::sync::Arc
+
+#[derive(Debug)]
+obj Tracked:
+	id: i64
+
+impl Drop for Tracked:
+	fn drop(mut self):
+		log!("drop Tracked({})", self.id)
+
+#[derive(Debug)]
+obj CounterBox:
+	val: i64
+
+impl CounterBox:
+	fn get(&self) -> i64:
+		return self.val
+
+	fn add(&mut self, d: i64):
+		self.val += d
+
+#[derive(Debug)]
+enum List {
+	Cons(i64, Tracked, Box<List>),
+	Nil,
+}
+
+fn read_counter(c: &CounterBox) -> i64 {
+	return c.val
+}
+
+fn sum_list(l: List) -> i64 {
+	match l:
+		List::Cons(v, _, next) => return v + sum_list(*next)
+		List::Nil => return 0
+}
+
+fn main() {
+	// 1. Box<T> scalar, mutation, clone, Display & Debug
+	let mut b: Box<i64> = Box::new(42)
+	log!("b={} dbg={:?}", b, b)
+	*b = 99
+	let b2 = b.clone()
+	log!("b={} b2={}", *b, *b2)
+
+	// 2. Box<T> auto-deref on field access, field mutation, &self / &mut self methods, and &Box<T> -> &T coercion
+	let mut cb = Box::new(CounterBox{ val: 10 })
+	cb.val += 5
+	cb.add(25)
+	log!("cb={} {} {}", cb.get(), cb.val, read_counter(&cb))
+
+	// 3. Moving a non-Copy struct out of *Box<T>
+	let boxed_t = Box::new(Tracked{ id: 100 })
+	let unboxed_t = *boxed_t
+	log!("unboxed={:?}", unboxed_t)
+
+	// 4. Recursive enum with Box<List>, Debug formatting, and recursive drop glue
+	{
+		let list = List::Cons(
+			10,
+			Tracked{ id: 1 },
+			Box::new(List::Cons(
+				20,
+				Tracked{ id: 2 },
+				Box::new(List::Nil)
+			))
+		)
+		log!("list={:?}", list)
+		let s = sum_list(list)
+		log!("sum={}", s)
+	}
+	log!("after list scope")
+
+	// 5. Rc<T> and Arc<T> Rust-style API
+	{
+		let r1: Rc<Tracked> = Rc::new(Tracked{ id: 200 })
+		let r2 = Rc::clone(&r1)
+		let r3 = r2.clone()
+		log!("rc count={} id={}", Rc::strong_count(&r1), r1.id)
+		std::mem::drop(r2)
+		std::mem::drop(r3)
+		log!("rc count after drops={}", Rc::strong_count(&r1))
+	}
+	{
+		let a1: Arc<Tracked> = Arc::new(Tracked{ id: 300 })
+		let a2 = Arc::clone(&a1)
+		log!("arc count={} id={}", Arc::strong_count(&a1), a2.id)
+	}
+	log!("done")
+}
+"#,
+        &[
+            "b=42 dbg=42",
+            "b=99 b2=99",
+            "cb=40 40 40",
+            "unboxed=Tracked { id: 100 }",
+            "list=Cons(10, Tracked { id: 1 }, Cons(20, Tracked { id: 2 }, Nil))",
+            "drop Tracked(1)",
+            "drop Tracked(2)",
+            "sum=30",
+            "after list scope",
+            "rc count=3 id=200",
+            "rc count after drops=1",
+            "drop Tracked(200)",
+            "arc count=2 id=300",
+            "drop Tracked(300)",
+            "done",
+            "drop Tracked(100)",
+        ],
+    );
+
+    // Negative check 1: Using Box<T> after moving non-Copy value out via *b fails with E0382
+    assert_err_code(
+        "box_move_out_use_after_move",
+        r#"
+use std::boxed::Box
+
+obj Resource:
+	id: i64
+
+fn main() {
+	let b = Box::new(Resource{ id: 1 })
+	let _r = *b
+	log!("{}", b.id)
+}
+"#,
+        "E0382",
+    );
+
+    // Negative check 2: Sending Rc<T> across thread! fails with E0277
+    assert_err_code(
+        "rc_not_send_across_threads",
+        r#"
+use std::rc::Rc
+
+fn worker(r: Rc<i64>) {
+	log!("{}", *r)
+}
+
+fn main() {
+	let r = Rc::new(42)
+	thread!(worker, r)
+}
+"#,
+        "E0277",
+    );
+}
+
+#[test]
+fn postfix_double_bang_unwrap() {
+    assert_ok_output(
+        "double_bang_unwrap_ok_and_some",
+        r#"
+obj Boxed:
+	x: i64
+
+fn ok_box(n: i64) -> Result<Boxed, str>:
+	return Result::Ok(Boxed{ x: n })
+
+fn ok_val(n: i64) -> Result<i64, str>:
+	return Result::Ok(n)
+
+fn some_opt(n: i64) -> Option<i64>:
+	return Option::Some(n)
+
+fn some_bool(b: bool) -> Option<bool>:
+	return Option::Some(b)
+
+fn nested_ok(n: i64) -> Result<Result<i64, str>, str>:
+	return Result::Ok(Result::Ok(n))
+
+fn main():
+	let r = ok_val(10)
+	let a = r!!
+	let b = ok_val(20)!!
+	let c = some_opt(30)!!
+	let d = ok_box(40)!!.x
+	let mut arr: Vec<Result<i64, str> > = vec![Result::Ok(50)]
+	let e = arr.pop()!!!!
+	let f = nested_ok(60)!!!!
+
+	let flag = true
+	let double_not = !!flag
+	let bang_after_unwrap = !some_bool(false)!!
+
+	log!("{} {} {} {} {} {} {} {}", a, b, c, d, e, f, double_not, bang_after_unwrap)
+"#,
+        &["10 20 30 40 50 60 true true"],
+    );
+
+    let err_run = run_gdrs_source(
+        "double_bang_unwrap_err_panics",
+        r#"
+fn fail() -> Result<i64, str>:
+	return Result::Err("boom")
+
+fn main():
+	let _v = fail()!!
+"#,
+    );
+    assert!(!err_run.status.success(), "expected Err!! to panic");
+
+    let none_run = run_gdrs_source(
+        "double_bang_unwrap_none_panics",
+        r#"
+fn main():
+	let none: Option<i64> = Option::None
+	let _v = none!!
+"#,
+    );
+    assert!(!none_run.status.success(), "expected None!! to panic");
+}
+
+#[test]
+fn round26_phase1_ergonomics_and_stdlib() {
+    let tmp_path = std::env::temp_dir().join(format!("gdrs_round26_fs_{}.txt", std::process::id()));
+    let tmp_path_str = tmp_path.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+    let _ = std::fs::remove_file(&tmp_path);
+
+    let src = format!(
+        r#"
+use std::fs
+use std::fs::File
+use std::time::{{Instant, sleep_ms, sleep_us}}
+use std::process::Command
+use std::string::String
+
+const NL_BYTE: u8 = b'\n'
+
+fn classify(n: i64) -> str:
+	if n < 0:
+		return "neg"
+	elif n == 0:
+		return "zero"
+	elif n < 10:
+		return "small"
+	else:
+		return "big"
+
+fn accept_str(s: str) -> i64:
+	return s.len()
+
+fn main():
+	// 1. elif, elif let, expression elif, and multiline braced else
+	let c0 = classify(-1)
+	let c1 = classify(0)
+	let c2 = classify(5)
+	let c3 = classify(42)
+
+	let opt: Option<i64> = Option::Some(9)
+	let mut opt_msg = ""
+	if let Option::None = &opt:
+		opt_msg = "none"
+	elif let Option::Some(v) = &opt:
+		opt_msg = if v > 10: "gt10" elif v == 9: "eq9" else: "lt9"
+	else:
+		opt_msg = "other"
+
+	let mut braced_val = 0
+	if false: {{
+		braced_val = 1
+	}}
+	elif true: {{
+		braced_val = 2
+	}}
+	else: {{
+		braced_val = 3
+	}}
+	log!("elif={{}},{{}},{{}},{{}},{{}},{{}}", c0, c1, c2, c3, opt_msg, braced_val)
+
+	// 2. Byte literals, match on bytes, string byte indexing, null-safe String->str
+	let empty_s = String::new()
+	let empty_len = accept_str(empty_s)
+	let raw = "abc\n"
+	let byte_kind = match raw[3]:
+		b'\r' => 1
+		b'\n' => 2
+		_ => 3
+	let owned = String::from("Z9")
+	log!("bytes={{}},{{}},{{}},{{}},{{}}", empty_len, raw[0] == b'a', byte_kind, NL_BYTE == b'\n', owned[1] == b'9')
+
+	// 3. String & str helpers + number parsing/formatting
+	let mut sb = String::with_capacity(8)
+	sb.push_byte(b' ')
+	sb.push_byte(b'4')
+	sb.push_byte(b'2')
+	sb.append(" ")
+	let p_i = sb.parse_i64()!!
+	sb.clear()
+	sb.append("  -3.5  ")
+	let p_f = sb.parse_f64()!!
+	let bad_i = "12x".parse_i64().is_none()
+	let bad_f = "1.2x".parse_f64().is_none()
+
+	let hay = "hello, world, hello"
+	let parts = hay.split(", ")
+	let rep = hay.replace("hello", "hi")
+	let tr = "  ok \t\n".trim()
+	let i_str = (123).to_string()
+	let f_str = (2.5).to_string()
+	log!(
+		"str={{}},{{}},{{}},{{}},{{}},{{}},{{}},{{}},{{}},{{}},{{}},{{}}",
+		p_i,
+		p_f,
+		bad_i,
+		bad_f,
+		hay.contains("world"),
+		hay.starts_with("hello"),
+		hay.ends_with("hello"),
+		hay.find("world")!!,
+		parts.len(),
+		parts[1].as_str(),
+		rep.as_str(),
+		tr.as_str()
+	)
+	log!("tostr={{}},{{}}", i_str.as_str(), f_str.as_str())
+
+	// 4. std::fs write & append
+	let p = "{tmp_path_str}"
+	fs::write(p, "line1\n")!!
+	fs::append(p, "line2\n")!!
+	let mut f = File::open_append(p)!!
+	f.write_bytes(&[b'o', b'k', b'\n'])!!
+	f.flush()!!
+	let _ = f.close()
+	let contents = fs::read_to_string(p)!!
+	log!("fs={{}}", contents.replace("\n", "|").as_str())
+
+	// 5. std::time sleep_ms / sleep_us
+	let t0 = Instant::now()
+	sleep_ms(12)
+	sleep_us(500)
+	let elapsed = t0.ms()
+	log!("slept={{}}", elapsed >= 5)
+
+	// 6. std::process Command args & stdout/stderr capture
+	let out = Command::new("/bin/sh").arg("-c").arg("printf 'out123'; printf 'err456' 1>&2").output()!!
+	let ok_status = Command::new("/bin/sh").args(&["-c", "exit 7"]).status()!!
+	log!("proc={{}},{{}},{{}},{{}}", out.success(), out.stdout.as_str(), out.stderr.as_str(), ok_status)
+"#
+    );
+
+    assert_ok_output(
+        "round26_phase1_positive",
+        &src,
+        &[
+            "elif=neg,zero,small,big,eq9,2",
+            "bytes=0,true,2,true,true",
+            "str=42,-3.5,true,true,true,true,true,7,3,world,hi, world, hi,ok",
+            "tostr=123,2.5",
+            "fs=line1|line2|ok|",
+            "slept=true",
+            "proc=true,out123,err456,7",
+        ],
+    );
+    let _ = std::fs::remove_file(&tmp_path);
+
+    // Negative check: index assignment into string is rejected
+    assert_err_code(
+        "round26_string_index_assign_rejected",
+        "fn main():\n\tlet mut s = \"abc\"\n\ts[0] = b'z'\n",
+        "E0594",
+    );
+
+    // Runtime bounds check: s[idx] panics out-of-bounds
+    let oob_run = run_gdrs_source(
+        "round26_string_index_oob_panics",
+        "fn main():\n\tlet s = \"ab\"\n\tlet _b = s[5]\n",
+    );
+    assert!(!oob_run.status.success(), "expected out-of-bounds s[5] to panic");
+}
+
+#[test]
+fn round27_phase2_collections_and_vec_refs() {
+    assert_ok_output(
+        "round27_phase2_positive",
+        r#"
+use std::collections::{VecDeque, HashMap}
+use std::core::Drop
+use std::string::String
+use std::vec::Vec
+
+obj Item:
+	id: i64
+
+impl Drop for Item:
+	fn drop(mut self):
+		log!("drop_item:{}", self.id)
+
+fn main():
+	// 1. Vec<String>: for s in &v, iter_ref, get, get_mut, remove, clear
+	let mut vs: Vec<String> = Vec::new()
+	vs.push(String::from("alpha"))
+	vs.push(String::from("beta"))
+	vs.push(String::from("gamma"))
+
+	let mut joined = String::new()
+	for s in &vs:
+		if !joined.is_empty():
+			joined.append(",")
+		joined.append(s.as_str())
+	log!("vec_for={}", joined.as_str())
+
+	let first_ref = vs.get(0)!!
+	log!("vec_get0={}", first_ref.as_str())
+	log!("vec_oob={}", vs.get(9).is_none())
+
+	let mid_mut = vs.get_mut(1)!!
+	mid_mut.append("!")
+	let removed = vs.remove(0)!!
+	log!("vec_rem={} len={} rem_first={}", removed.as_str(), vs.len(), vs.get(0)!!.as_str())
+
+	{
+		let mut it = vs.iter_ref()
+		let mut iter_count = 0
+		while let Option::Some(s) = it.next():
+			iter_count = iter_count + s.len()
+		log!("vec_iter_ref_chars={}", iter_count)
+	}
+	vs.clear()
+	log!("vec_after_clear={}", vs.len())
+
+	// 2. VecDeque<String>: wrap-around push_front/push_back + grow + pop + clear
+	let mut dq: VecDeque<String> = VecDeque::with_capacity(4)
+	dq.push_back(String::from("b"))
+	dq.push_front(String::from("a"))
+	dq.push_back(String::from("c"))
+	let f0 = dq.pop_front()!!
+	dq.push_back(String::from("d"))
+	dq.push_back(String::from("e"))
+	dq.push_front(String::from("z"))
+	dq.push_back(String::from("f"))
+	dq.push_back(String::from("g"))
+	let b0 = dq.pop_back()!!
+	log!(
+		"dq=f0:{} b0:{} front:{} back:{} len:{}",
+		f0.as_str(),
+		b0.as_str(),
+		dq.front()!!.as_str(),
+		dq.back()!!.as_str(),
+		dq.len()
+	)
+	dq.clear()
+	log!("dq_cleared={}", dq.is_empty())
+
+	// 3. HashMap<String, i64> + HashMap<i64, String> + rehash + overwrite + remove
+	let mut scores: HashMap<String, i64> = HashMap::new()
+	assert!(scores.insert(String::from("alice"), 10).is_none())
+	let prev = scores.insert(String::from("alice"), 25)!!
+	scores.insert(String::from("bob"), 40)
+	let bob_mut = scores.get_mut(&String::from("bob"))!!
+	*bob_mut = *bob_mut + 2
+	let rm_bob = scores.remove(&String::from("bob"))!!
+	let has_bob = scores.contains_key(&String::from("bob"))
+	let alice_v = *scores.get(&String::from("alice"))!!
+	log!("hm1=prev:{} rm:{} has_bob:{} alice:{} len:{}", prev, rm_bob, has_bob, alice_v, scores.len())
+
+	let mut num_map: HashMap<i64, String> = HashMap::new()
+	for i in 0..24:
+		num_map.insert(i, format!("v{}", i))
+	log!("hm2=len:{} k17:{} k99:{}", num_map.len(), num_map.get(&17)!!.as_str(), num_map.get(&99).is_none())
+
+	let mut str_map: HashMap<str, String> = HashMap::new()
+	str_map.insert("mode", String::from("gather"))
+	log!("hm_str={}", str_map.get(&"mode")!!.as_str())
+
+	// 4. Owned String/str::slice (no ring buffer)
+	let sl1 = "hello world".slice(0, 5)
+	let owned_src = String::from("abcdef")
+	let sl2 = owned_src.slice(2, 5)
+	log!("slice={},{}", sl1.as_str(), sl2.as_str())
+
+	// 5. Drop tracking inside Vec::clear, VecDeque, and HashMap
+	{
+		let mut dv: Vec<Item> = Vec::new()
+		dv.push(Item{ id: 1 })
+		dv.push(Item{ id: 2 })
+		dv.clear()
+
+		let mut dd: VecDeque<Item> = VecDeque::new()
+		dd.push_back(Item{ id: 3 })
+		dd.push_front(Item{ id: 4 })
+
+		let mut dm: HashMap<i64, Item> = HashMap::new()
+		dm.insert(10, Item{ id: 5 })
+		let old_item = dm.insert(10, Item{ id: 6 })!!
+		let _ = old_item.id
+	}
+	log!("after_drops")
+"#,
+        &[
+            "vec_for=alpha,beta,gamma",
+            "vec_get0=alpha",
+            "vec_oob=true",
+            "vec_rem=alpha len=2 rem_first=beta!",
+            "vec_iter_ref_chars=10",
+            "vec_after_clear=0",
+            "dq=f0:a b0:g front:z back:f len:6",
+            "dq_cleared=true",
+            "hm1=prev:10 rm:42 has_bob:false alice:25 len:1",
+            "hm2=len:24 k17:v17 k99:true",
+            "hm_str=gather",
+            "slice=hello,cde",
+            "drop_item:1",
+            "drop_item:2",
+            "drop_item:5",
+            "drop_item:6",
+            "drop_item:4",
+            "drop_item:3",
+            "after_drops",
+        ],
+    );
+
+    assert_err_code(
+        "round27_option_local_ref_cannot_escape",
+        "fn bad() -> Option<&i64>:\n\tlet x = 5\n\treturn Option::Some(&x)\nfn main():\n\tlet _ = bad()\n",
+        "E0515",
+    );
+}
+
+#[test]
+fn round28_phase3_std_net() {
+    let sock_path = std::env::temp_dir().join(format!("gdrs_round28_unix_{}.sock", std::process::id()));
+    let sock_path_str = sock_path.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+    let _ = std::fs::remove_file(&sock_path);
+
+    let src = format!(
+        r#"
+use std::net::{{TcpListener, TcpStream, UnixListener, UnixStream}}
+
+fn main():
+	// 1. TCP loopback client + server
+	let listener = TcpListener::bind("127.0.0.1", 0)!!
+	let port = listener.local_port()
+	let mut client = TcpStream::connect("127.0.0.1", port)!!
+	let mut server_conn = listener.accept()!!
+
+	client.write_str("GET /api\nbody")!!
+	client.shutdown_write()!!
+	let line1 = server_conn.read_line()!!
+	let rest = server_conn.read_to_end()!!
+	server_conn.write_bytes(&[b'O', b'K'])!!
+	server_conn.shutdown_write()!!
+	let resp = client.read_to_end()!!
+	log!("tcp={{}}|{{}}|{{}}", line1.trim().as_str(), rest.as_str(), resp.as_str())
+
+	// 2. Unix domain socket client + server
+	let u_listener = UnixListener::bind("{sock_path_str}")!!
+	let mut u_client = UnixStream::connect("{sock_path_str}")!!
+	let mut u_srv = u_listener.accept()!!
+
+	u_client.write_str("ping\n")!!
+	let u_msg = u_srv.read_line()!!
+	u_srv.write_str("pong")!!
+	u_srv.shutdown_write()!!
+	let u_reply = u_client.read_to_end()!!
+	log!("unix={{}}|{{}}", u_msg.trim().as_str(), u_reply.as_str())
+"#
+    );
+
+    assert_ok_output(
+        "round28_phase3_std_net_positive",
+        &src,
+        &[
+            "tcp=GET /api|body|OK",
+            "unix=ping|pong",
+        ],
+    );
+    let _ = std::fs::remove_file(&sock_path);
+}
+
+#[test]
+fn round28_float_to_int_cast() {
+    let src = r#"
+fn get_opt(flag: bool) -> Option<f64>:
+	if flag:
+		return Some(42.5)
+	return None
+
+fn main():
+	let a: f64 = 42.0
+	let b: f64 = -7.9
+	let c: f32 = 12.75 as f32
+	let opt = get_opt(true)
+	log!("casts={}|{}|{}|{}|{}", a as i64, b as i64, c as i32, a as u8, opt!! as i64)
+"#;
+    assert_ok_output("round28_float_to_int_cast", src, &["casts=42|-7|12|42|42"]);
+}
+

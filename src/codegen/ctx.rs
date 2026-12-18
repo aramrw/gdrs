@@ -12,7 +12,17 @@ use crate::codegen::drops::{
     mark_drop_flag_moved,
 };
 use crate::codegen::expr::{coerce_val, cranelift_type_of};
+use crate::codegen::layout::ReprKind;
 use crate::sanal::StructLayout;
+
+#[derive(Clone, Copy)]
+pub struct LoopTarget {
+    pub header_block: Block,
+    pub exit_block: Block,
+    pub scope_depth: usize,
+    pub temp_depth: usize,
+    pub result_repr: Option<(ReprKind, Option<Value>)>,
+}
 
 pub struct ProgramMeta<'a> {
     pub struct_layouts: HashMap<String, StructLayout>,
@@ -23,6 +33,10 @@ pub struct ProgramMeta<'a> {
     pub fn_return_types: HashMap<String, Type>,
     pub known_drop_fns: HashSet<String>,
     pub trait_methods: HashMap<String, Vec<String>>,
+    pub trait_consuming_methods: HashSet<(String, String)>,
+    pub track_caller_fns: HashSet<String>,
+    pub closure_unpacked_call_once_fns: HashSet<String>,
+    pub static_globals: HashMap<String, (Type, bool)>,
     pub source_map: &'a crate::loader::SourceMap,
 }
 
@@ -39,10 +53,22 @@ impl<'a> ProgramMeta<'a> {
         let mut fn_param_types = HashMap::new();
         let mut fn_return_types = HashMap::new();
         let mut known_drop_fns = HashSet::new();
+        let mut track_caller_fns = HashSet::new();
+        let mut closure_unpacked_call_once_fns = HashSet::new();
+        let all_fn_names: HashSet<&str> = program.functions.iter().map(|f| f.name.as_str()).collect();
 
         for func in &program.functions {
             if func.name.ends_with("_drop") {
                 known_drop_fns.insert(func.name.clone());
+            }
+            if func.is_track_caller {
+                track_caller_fns.insert(func.name.clone());
+            }
+            if func.name.starts_with("__Closure_") && func.name.ends_with("_call_once") {
+                let mut_name = func.name.replacen("_call_once", "_call_mut", 1);
+                if !all_fn_names.contains(mut_name.as_str()) {
+                    closure_unpacked_call_once_fns.insert(func.name.clone());
+                }
             }
         }
 
@@ -50,8 +76,9 @@ impl<'a> ProgramMeta<'a> {
         for imp in &program.impls {
             if let Some(ref tr_name) = imp.trait_name {
                 if tr_name != "Drop" && !tr_name.ends_with("Drop") {
+                    let prefix = crate::ast::impl_method_prefix(&imp.target_type);
                     for m in &imp.methods {
-                        non_drop_trait_methods.insert(format!("{}_{}", imp.target_type, m.name));
+                        non_drop_trait_methods.insert(format!("{prefix}_{}", m.name));
                     }
                 }
             }
@@ -96,10 +123,47 @@ impl<'a> ProgramMeta<'a> {
             fn_move_params.insert(func.name.clone(), moves);
         }
 
+        for ext in &program.externs {
+            for ef in &ext.functions {
+                let p_tys: Vec<Type> = ef.params.iter().map(|p| p.ty).collect();
+                fn_param_types
+                    .entry(ef.c_name.clone())
+                    .or_insert_with(|| p_tys.clone());
+                fn_return_types
+                    .entry(ef.c_name.clone())
+                    .or_insert(ef.return_type);
+                fn_param_types
+                    .entry(ef.name.clone())
+                    .or_insert(p_tys);
+                fn_return_types
+                    .entry(ef.name.clone())
+                    .or_insert(ef.return_type);
+            }
+        }
+
         let mut trait_methods = HashMap::new();
+        let mut trait_consuming_methods = HashSet::new();
         for t in &program.traits {
-            let names: Vec<String> = t.methods.iter().map(|m| m.name.clone()).collect();
+            let mut names = Vec::with_capacity(t.methods.len());
+            for m in &t.methods {
+                names.push(m.name.clone());
+                let by_val_self = m
+                    .params
+                    .first()
+                    .is_some_and(|p| p.name == "self" && !matches!(p.ty, Type::Ref(_) | Type::MutRef(_)));
+                let is_non_consuming = m.name == "fmt"
+                    || m.name == "to_string"
+                    || (m.return_type != Type::Unit && m.return_type.is_copy());
+                if by_val_self && !is_non_consuming {
+                    trait_consuming_methods.insert((t.name.clone(), m.name.clone()));
+                }
+            }
             trait_methods.insert(t.name.clone(), names);
+        }
+
+        let mut static_globals = HashMap::new();
+        for st in &program.statics {
+            static_globals.insert(st.name.clone(), (st.ty, st.is_mut));
         }
 
         Self {
@@ -111,6 +175,10 @@ impl<'a> ProgramMeta<'a> {
             fn_return_types,
             known_drop_fns,
             trait_methods,
+            trait_consuming_methods,
+            track_caller_fns,
+            closure_unpacked_call_once_fns,
+            static_globals,
             source_map,
         }
     }
@@ -141,13 +209,15 @@ pub struct CodegenCtx<'a, 'b> {
     pub var_counter: usize,
     pub scopes: Vec<ScopeFrame>,
     pub drop_flags: HashMap<String, StackSlot>,
-    pub loop_stack: Vec<(Block, Block, usize, usize)>,
+    pub loop_stack: Vec<LoopTarget>,
     /// Variables whose address is taken via `&` / `&mut` inside this function.
     pub addr_taken: HashSet<String>,
     /// Stack slots backing addressable scalar variables so `&mut x` mutates `x` in place.
     pub var_slots: HashMap<String, (StackSlot, cranelift_codegen::ir::Type)>,
     /// Statement-scoped unconsumed rvalue temporaries dropped in LIFO order at statement exit.
     pub temp_scopes: Vec<Vec<(Value, Type)>>,
+    /// Implicit `(caller_file, caller_line, caller_col)` forwarded when compiling `#[track_caller]` functions.
+    pub current_caller_loc: Option<(Value, Value, Value)>,
 }
 
 impl<'a, 'b> CodegenCtx<'a, 'b> {
@@ -167,14 +237,22 @@ impl<'a, 'b> CodegenCtx<'a, 'b> {
             addr_taken: HashSet::new(),
             var_slots: HashMap::new(),
             temp_scopes: Vec::new(),
+            current_caller_loc: None,
         }
     }
 
     pub fn is_addressable_scalar(ty: &Type) -> bool {
-        matches!(
-            ty,
-            Type::Int | Type::I32 | Type::Float | Type::F32 | Type::Bool | Type::Str | Type::Ptr(_)
-        )
+        ty.is_numeric()
+            || matches!(
+                ty,
+                Type::Bool
+                    | Type::Str
+                    | Type::Ptr(_)
+                    | Type::FnPtr(_, _)
+                    | Type::Box(_)
+                    | Type::Rc(_)
+                    | Type::Arc(_)
+            )
     }
 
     /// Binds `name` to `var` in the current lexical scope, saving any shadowed outer binding
