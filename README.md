@@ -55,7 +55,7 @@ GDRS uses Rust-style explicit error handling with `Result<T, E>`, `Option<T>`, t
    - `Result` (`Ok(val)` / `Err(err)`) and `Option` (`Some(val)` / `None`) provide `.is_ok()`, `.is_err()`, `.is_some()`, `.is_none()`, and `.unwrap()`.
    - Handle variants explicitly with `match`, or propagate early with `?` on `Result` and `Option` values:
 
-   ```gdrs
+   ```rust
    use std::fs::File
 
    fn read_config(path: str) -> Result<String, IoError>:
@@ -67,7 +67,7 @@ GDRS uses Rust-style explicit error handling with `Result<T, E>`, `Option<T>`, t
 2. **Custom Errors (`#[derive(Error)]`)**:
    - Annotate an `enum` or `obj` with `#[derive(Error)]` and `#[err("...")]` (or `#[error("...")]`) to automatically generate `.to_string()` and `.fmt()` for `{}` formatting:
 
-   ```gdrs
+   ```rust
    #[derive(Error)]
    enum ParseError:
        #[err("invalid token at line {0}")]
